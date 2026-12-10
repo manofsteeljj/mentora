@@ -8,69 +8,29 @@ import {
   Filter,
   Search,
   Download,
-  Save,
   FileSpreadsheet,
   TrendingUp,
   TrendingDown,
   Minus,
-  Check,
-  X,
 } from 'lucide-react'
 import { Progress } from './ui/progress'
 import { formatCourseLabel } from '../lib/courseDisplay'
+import { FilterBar, useListFilters, gradeBand, GRADE_BANDS, GENDER_LABELS, normalizeGender } from './ui/listFilters'
+import { computeStudentGrade, computeFinalGrade, descriptorFor, getWeights } from '../lib/depedGrading'
 import OnlyOfficeEditor from './OnlyOfficeEditor'
-
-// ─── DepEd Transmutation Table (matches the official E-Class Record "NewTransmu" table) ──
-const TRANSMUTATION_TABLE = [
-  [0, 39.99, 60], [40, 42.99, 61], [43, 45.99, 62], [46, 47.99, 63], [48, 49.99, 64],
-  [50, 51.99, 65], [52, 53.99, 66], [54, 55.99, 67], [56, 57.99, 68], [58, 59.99, 69],
-  [60, 61.99, 70], [62, 63.99, 71], [64, 65.99, 72], [66, 67.99, 73], [68, 69.99, 74],
-  [70, 72.99, 75], [73, 74.99, 76], [75, 75.99, 77], [76, 76.99, 78], [77, 77.99, 79],
-  [78, 78.99, 80], [79, 79.99, 81], [80, 80.99, 82], [81, 81.99, 83], [82, 82.99, 84],
-  [83, 83.99, 85], [84, 84.99, 86], [85, 85.99, 87], [86, 86.99, 88], [87, 87.99, 89],
-  [88, 88.99, 90], [89, 89.99, 91], [90, 90.99, 92], [91, 91.99, 93], [92, 92.99, 94],
-  [93, 93.99, 95], [94, 94.99, 96], [95, 95.99, 97], [96, 97.49, 98], [97.5, 99.49, 99],
-  [99.5, 100, 100],
-]
-
-// ─── DepEd Descriptor Table (matches the official template's "DESCRIPTORS" table) ────────
-const DESCRIPTOR_TABLE = [
-  [0, 64, 'Emerging'], [65, 74, 'Developing'], [75, 79, 'Connecting'],
-  [80, 89, 'Benchmarking'], [90, 100, 'Advancing'],
-]
-
-function transmute(g) {
-  g = Number(g)
-  if (isNaN(g)) return null
-  if (g >= 100) return 100
-  if (g < 0) return 60
-  for (const [lo, hi, out] of TRANSMUTATION_TABLE) {
-    if (g >= lo && g <= hi) return out
-  }
-  return 60
-}
-
-function descriptorFor(termGrade) {
-  const g = Number(termGrade)
-  if (isNaN(g)) return ''
-  for (const [lo, hi, label] of DESCRIPTOR_TABLE) {
-    if (g >= lo && g <= hi) return label
-  }
-  return ''
-}
-
-// ─── Subject weights (DepEd) ──────────────────────────────────────────────────
-function getWeights(subject) {
-  const upper = (subject || '').toUpperCase()
-  if (upper.includes('EPP') || upper.includes('TLE') || upper.includes('PANTAHANAN'))
-    return { ww: 0.20, pt: 0.60, qa: 0.20 }
-  // Default (matches the attached template): WW 20%, PT 50%, ST+TE 30%
-  return { ww: 0.20, pt: 0.50, qa: 0.30 }
-}
 
 function termLabel(q) {
   const map = { '1st': 'TERM 1', '2nd': 'TERM 2', '3rd': 'TERM 3' }
   return map[q] || 'TERM 1'
+}
+
+// Badge colors for the official DepEd descriptors
+const DESCRIPTOR_BADGES = {
+  Advancing: 'bg-green-600',
+  Benchmarking: 'bg-blue-600',
+  Connecting: 'bg-yellow-600',
+  Developing: 'bg-orange-600',
+  Emerging: 'bg-red-600',
 }
 
 // ─── Shared style constants (mirrors the official DepEd E-Class Record) ──────────────────
@@ -104,6 +64,18 @@ function buildDepEdSheet(ExcelJS, wb, sheetName, course, students, gradebook, te
   const wwPct = Math.round(weights.ww * 100)
   const ptPct = Math.round(weights.pt * 100)
   const qaPct = Math.round(weights.qa * 100)
+
+  // ─── Gradebook data (raw scores from the Grading page) ──────────────────
+  const assessments = gradebook?.assessments || []
+  const grades = gradebook?.grades || []
+  const gradeMap = {}
+  for (const g of grades) {
+    if (!gradeMap[g.student_id]) gradeMap[g.student_id] = {}
+    gradeMap[g.student_id][g.assessment_id] = g.score
+  }
+  const wwAssess = assessments.filter(a => ['activity', 'quiz'].includes(a.type))
+  const ptAssess = assessments.filter(a => ['project', 'assignment'].includes(a.type))
+  const qaAssess = assessments.filter(a => a.type === 'exam')
 
   // Column widths — A..AB, matching the official template
   ws.columns = [
@@ -235,16 +207,27 @@ function buildDepEdSheet(ExcelJS, wb, sheetName, course, students, gradebook, te
   ws.getCell('B10').font = { bold: true, size: 11 }
   ws.getCell('B10').alignment = { horizontal: 'right' }
   ws.getCell('B10').border = box()
-  ws.getCell('K10').value = 100
+
+  // Per-item HPS from the gradebook — same as the official template's HPS row.
+  // The component Total/HPS divisors are live SUM formulas over these cells,
+  // so the exported sheet recalculates exactly like the E-Class Record.
+  const wwHpsCols = ['F', 'G', 'H', 'I', 'J']
+  const ptHpsCols = ['N', 'O', 'P']
+  const qaHpsCols = ['T', 'U', 'V']
+  wwAssess.slice(0, 5).forEach((a, i) => { ws.getCell(`${wwHpsCols[i]}10`).value = Number(a.max_score || 0) })
+  ptAssess.slice(0, 3).forEach((a, i) => { ws.getCell(`${ptHpsCols[i]}10`).value = Number(a.max_score || 0) })
+  qaAssess.slice(0, 3).forEach((a, i) => { ws.getCell(`${qaHpsCols[i]}10`).value = Number(a.max_score || 0) })
+
+  ws.getCell('K10').value = { formula: 'IF(COUNT($F10:$J10)=0,"",SUM($F10:$J10))' }
   ws.getCell('L10').value = 100
   ws.getCell('M10').value = weights.ww
-  ws.getCell('Q10').value = 100
+  ws.getCell('Q10').value = { formula: 'IF(COUNT($N10:$P10)=0,"",SUM($N10:$P10))' }
   ws.getCell('R10').value = 100
   ws.getCell('S10').value = weights.pt
-  ws.getCell('W10').value = 100
+  ws.getCell('W10').value = { formula: 'IF(COUNT($T10:$V10)=0,"",SUM($T10:$V10))' }
   ws.getCell('X10').value = 100
   ws.getCell('Y10').value = weights.qa
-  for (const col of ['K', 'L', 'M', 'Q', 'R', 'S', 'W', 'X', 'Y']) {
+  for (const col of ['F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y']) {
     const cell = ws.getCell(`${col}10`)
     cell.font = { bold: true, size: 11 }
     cell.alignment = CENTER_NOWRAP
@@ -254,18 +237,6 @@ function buildDepEdSheet(ExcelJS, wb, sheetName, course, students, gradebook, te
   }
   ws.getRow(10).height = 18
   ws.getRow(8).height = 46.75
-
-  // ─── Grade computation (raw scores from the gradebook) ───────────────────
-  const assessments = gradebook?.assessments || []
-  const grades = gradebook?.grades || []
-  const gradeMap = {}
-  for (const g of grades) {
-    if (!gradeMap[g.student_id]) gradeMap[g.student_id] = {}
-    gradeMap[g.student_id][g.assessment_id] = g.score
-  }
-  const wwAssess = assessments.filter(a => ['activity', 'quiz'].includes(a.type))
-  const ptAssess = assessments.filter(a => ['project', 'assignment'].includes(a.type))
-  const qaAssess = assessments.filter(a => a.type === 'exam')
 
   // Writes one student row with live Excel formulas identical to the DepEd template
   const writeStudentRow = (rowNum, num, student) => {
@@ -301,34 +272,23 @@ function buildDepEdSheet(ExcelJS, wb, sheetName, course, students, gradebook, te
     ws.getCell(`Y${rowNum}`).value = { formula: `IF($X${rowNum}="","",ROUND($X${rowNum}*$Y$10,2))` }
     ws.getCell(`Z${rowNum}`).value = { formula: `IF($W${rowNum}="","",ROUND(SUM($M${rowNum},$S${rowNum},$Y${rowNum}),2))` }
 
-    // Term grade (transmuted) & descriptor — computed in JS since named-range VLOOKUP
-    // needs a helper sheet; values match the official transmutation/descriptor tables.
-    let wwMax = 0, ptMax = 0, qaMax = 0
-    for (let i = 0; i < Math.min(wwAssess.length, 5); i++) if (sg[wwAssess[i].id] != null) wwMax += Number(wwAssess[i].max_score || 100)
-    for (let i = 0; i < Math.min(ptAssess.length, 3); i++) if (sg[ptAssess[i].id] != null) ptMax += Number(ptAssess[i].max_score || 100)
-    for (let i = 0; i < Math.min(qaAssess.length, 3); i++) if (sg[qaAssess[i].id] != null) qaMax += Number(qaAssess[i].max_score || 40)
-
-    let initialGrade = null
-    if (wwMax > 0 || ptMax > 0 || qaMax > 0) {
-      const wwRaw = wwAssess.slice(0, 5).reduce((s, a) => s + (sg[a.id] != null ? Number(sg[a.id]) : 0), 0)
-      const ptRaw = ptAssess.slice(0, 3).reduce((s, a) => s + (sg[a.id] != null ? Number(sg[a.id]) : 0), 0)
-      const qaRaw = qaAssess.slice(0, 3).reduce((s, a) => s + (sg[a.id] != null ? Number(sg[a.id]) : 0), 0)
-      const wwPs = wwMax > 0 ? (wwRaw / wwMax) * 100 : null
-      const ptPs = ptMax > 0 ? (ptRaw / ptMax) * 100 : null
-      const qaPs = qaMax > 0 ? (qaRaw / qaMax) * 100 : null
-      if (wwPs != null && ptPs != null && qaPs != null) {
-        initialGrade = Math.round((wwPs * weights.ww + ptPs * weights.pt + qaPs * weights.qa) * 100) / 100
-      }
-    } else {
-      const periodKey = { '1st': 'first', '2nd': 'second', '3rd': 'third' }[period]
-      const avg = student.grades?.[periodKey]
-      if (avg != null) initialGrade = Math.round(avg * 100) / 100
-    }
-
-    if (initialGrade != null) {
-      const termGrade = transmute(initialGrade)
-      ws.getCell(`AA${rowNum}`).value = termGrade
-      ws.getCell(`AB${rowNum}`).value = descriptorFor(termGrade)
+    // Term grade (transmuted) & descriptor — the same shared computation the
+    // Grading page uses, run over the assessments written into this sheet's
+    // fixed slots (5 WW / 3 PT / 3 ST-TE), so the static values match the
+    // sheet's own live formulas.
+    const cappedAssess = [
+      ...wwAssess.slice(0, 5),
+      ...ptAssess.slice(0, 3),
+      ...qaAssess.slice(0, 3),
+    ]
+    const result = computeStudentGrade(
+      cappedAssess,
+      (aid) => (sg[aid] != null ? Number(sg[aid]) : null),
+      weights
+    )
+    if (result.termGrade != null) {
+      ws.getCell(`AA${rowNum}`).value = result.termGrade
+      ws.getCell(`AB${rowNum}`).value = descriptorFor(result.termGrade)
     }
 
     for (const col of ['A', 'B', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'AA', 'AB']) {
@@ -451,10 +411,6 @@ export default function ClassRecord() {
   const [gradebookByCourse, setGradebookByCourse] = useState({})
 
   const [selectedCourse, setSelectedCourse] = useState('')
-  const [searchQuery, setSearchQuery] = useState('')
-  const [editingCell, setEditingCell] = useState(null)
-  const [editValue, setEditValue] = useState('')
-  const [gradeOverrides, setGradeOverrides] = useState({})
 
   function getToken() {
     return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || ''
@@ -519,7 +475,9 @@ export default function ClassRecord() {
       .catch(() => {})
   }, [])
 
-  // Fetch gradebook assessments + grades for export
+  // Fetch gradebook assessments + grades for every course and period.
+  // These are the raw scores entered on the Grading page; the Class Record
+  // computes its grades from them automatically.
   useEffect(() => {
     if (!courses.length) return
     const coursesToFetch = selectedCourse
@@ -549,13 +507,13 @@ export default function ClassRecord() {
       )
     )
       .then(results => {
-        // Pick the period with the most grade data per course
+        // Keep every period per course: { [courseId]: { '1st': {…}, '2nd': {…}, '3rd': {…} } }
         const map = {}
         for (const result of results) {
-          const cid = result.courseId
-          const score = result.grades.length + result.assessments.length
-          if (!map[cid] || score > (map[cid].grades.length + map[cid].assessments.length)) {
-            map[cid] = result
+          if (!map[result.courseId]) map[result.courseId] = {}
+          map[result.courseId][result.period] = {
+            assessments: result.assessments,
+            grades: result.grades,
           }
         }
         setGradebookByCourse(map)
@@ -577,86 +535,113 @@ export default function ClassRecord() {
     }
   }, [courseOptions, selectedCourse])
 
-  const splitIntoThree = (items) => {
-    const n = items.length
-    if (n === 0) return [[], [], []]
-    const base = Math.floor(n / 3)
-    const rem = n % 3
-    const sizes = [0, 1, 2].map(i => base + (i < rem ? 1 : 0))
-    const result = []
-    let cursor = 0
-    for (const size of sizes) {
-      result.push(items.slice(cursor, cursor + size))
-      cursor += size
+  // Per course, the gradebook period with the most data — used by the Excel
+  // export and the ONLYOFFICE handoff (same selection the export always made).
+  const exportGradebookByCourse = useMemo(() => {
+    const map = {}
+    for (const [cid, periods] of Object.entries(gradebookByCourse)) {
+      let best = null
+      for (const period of ['1st', '2nd', '3rd']) {
+        const gb = periods[period]
+        if (!gb) continue
+        const score = gb.grades.length + gb.assessments.length
+        if (!best || score > best.grades.length + best.assessments.length) {
+          best = { ...gb, period }
+        }
+      }
+      if (best) map[cid] = best
     }
-    return result
-  }
+    return map
+  }, [gradebookByCourse])
 
-  const averagePercent = (items) => {
-    const scored = items.filter(a => a && a.score !== null && a.score !== undefined)
-    if (scored.length === 0) return null
-    const sum = scored.reduce((acc, a) => {
-      const max = Number(a.maxScore || 100) || 100
-      const score = Number(a.score)
-      if (!Number.isFinite(score) || max <= 0) return acc
-      return acc + (score / max) * 100
-    }, 0)
-    return sum / scored.length
-  }
-
+  // ─── Running grade computation (automatic, from the Grading page data) ───
   const classRows = useMemo(() => {
+    const PERIOD_KEYS = [['1st', 'first'], ['2nd', 'second'], ['3rd', 'third']]
+
     return students.map(s => {
-      const activities = Array.isArray(s.activities) ? s.activities : []
-      const scoredSorted = activities
-        .filter(a => a && a.score !== null && a.score !== undefined)
-        .slice()
-        .sort((a, b) => {
-          const da = new Date(a.submittedDate || 0).getTime()
-          const db = new Date(b.submittedDate || 0).getTime()
-          return da - db
-        })
+      const courseId = String(s.course?.id || '')
+      const course = courses.find(c => String(c.id) === courseId)
+      const weights = getWeights(course?.course_name || course?.name || '')
+      const periodBook = gradebookByCourse[courseId] || {}
 
-      const [p1, p2, p3] = splitIntoThree(scoredSorted)
-
-      const computed = {
-        first: averagePercent(p1),
-        second: averagePercent(p2),
-        third: averagePercent(p3),
-        final: s.average !== null && s.average !== undefined ? Number(s.average) : averagePercent(scoredSorted),
+      const termGrades = {}
+      for (const [period, key] of PERIOD_KEYS) {
+        const data = periodBook[period]
+        if (!data || !data.assessments.length) {
+          termGrades[key] = null
+          continue
+        }
+        // Scores keyed per student, per assessment
+        const scoreMap = {}
+        for (const g of data.grades) {
+          const sid = String(g.student_id)
+          if (!scoreMap[sid]) scoreMap[sid] = {}
+          scoreMap[sid][g.assessment_id] = g.score
+        }
+        const result = computeStudentGrade(
+          data.assessments,
+          (aid) => {
+            const score = scoreMap[String(s.id)]?.[aid]
+            return score != null ? Number(score) : null
+          },
+          weights
+        )
+        termGrades[key] = result.termGrade
       }
 
-      const pick = (period) => {
-        const key = `${s.id}:${period}`
-        if (Object.prototype.hasOwnProperty.call(gradeOverrides, key)) return gradeOverrides[key]
-        return computed[period]
-      }
+      // Final Grade — average of the three transmuted term grades, blank
+      // until all three exist (SUMMARY OF GRADES sheet).
+      termGrades.final = computeFinalGrade([termGrades.first, termGrades.second, termGrades.third])
 
       return {
         id: String(s.id),
         name: s.name,
         studentNumber: s.studentNumber || s.student_number || '',
-        courseId: String(s.course?.id || ''),
+        courseId,
         courseLabel: s.course ? `${s.course.course_code} - ${s.course.course_name}` : '—',
         section: s.course?.section || '—',
-        grades: {
-          first: pick('first'),
-          second: pick('second'),
-          third: pick('third'),
-          final: pick('final'),
-        },
+        gender: s.gender || '',
+        grades: termGrades,
+        finalDescriptor: termGrades.final != null ? descriptorFor(termGrades.final) : '',
       }
     })
-  }, [students, gradeOverrides])
+  }, [students, gradebookByCourse, courses])
 
-  const filteredStudents = useMemo(() => {
-    return classRows.filter(student => {
-      const matchesCourse = selectedCourse ? student.courseId === selectedCourse : false
-      const matchesSearch =
-        student.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        String(student.studentNumber || '').includes(searchQuery)
-      return matchesCourse && matchesSearch
-    })
-  }, [classRows, selectedCourse, searchQuery])
+  // Advanced filtering (search, gender, final grade band) over the class record.
+  const list = useListFilters(classRows, {
+    search: (s, q) =>
+      [s.name, s.studentNumber, s.courseLabel, s.section].some((f) =>
+        String(f || '').toLowerCase().includes(q)
+      ),
+    filters: [
+      {
+        key: 'gender',
+        label: 'Gender',
+        allLabel: 'All Genders',
+        value: (s) => normalizeGender(s.gender),
+        options: ['male', 'female'],
+        labels: GENDER_LABELS,
+      },
+      {
+        key: 'band',
+        label: 'Final Grade',
+        allLabel: 'All Grades',
+        value: (s) => gradeBand(s.grades?.final ?? null),
+        options: GRADE_BANDS,
+        labels: {
+          Excellent: 'Excellent (90+)',
+          Good: 'Good (80-89)',
+          Passing: 'Passing (75-79)',
+          'At Risk': 'Below 75',
+        },
+      },
+    ],
+  })
+
+  const filteredStudents = useMemo(
+    () => list.filtered.filter((s) => (selectedCourse ? s.courseId === selectedCourse : false)),
+    [list.filtered, selectedCourse]
+  )
 
   const selectedCourseStudents = useMemo(() => {
     return classRows.filter(student => student.courseId === selectedCourse)
@@ -692,32 +677,8 @@ export default function ClassRecord() {
       })
       .filter(g => g !== null && g !== undefined)
 
-    if (validGrades.length === 0) return 0
+    if (validGrades.length === 0) return null
     return validGrades.reduce((sum, grade) => sum + grade, 0) / validGrades.length
-  }
-
-  const handleEditGrade = (studentId, period, currentValue) => {
-    setEditingCell({ studentId, period })
-    setEditValue(currentValue !== null && currentValue !== undefined ? String(currentValue) : '')
-  }
-
-  const handleSaveGrade = () => {
-    if (!editingCell) return
-    const parsed = Number.parseFloat(editValue)
-    const next = Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : null
-
-    setGradeOverrides(prev => ({
-      ...prev,
-      [`${editingCell.studentId}:${editingCell.period}`]: next,
-    }))
-
-    setEditingCell(null)
-    setEditValue('')
-  }
-
-  const handleCancelEdit = () => {
-    setEditingCell(null)
-    setEditValue('')
   }
 
   const handleExport = async () => {
@@ -731,7 +692,7 @@ export default function ClassRecord() {
       const exportCourses = selectedCourse
         ? courses.filter(c => String(c.id) === selectedCourse)
         : courses
-      await exportDepEdExcel(exportCourses, classRows, gradebookByCourse, teacherName, schoolInfo)
+      await exportDepEdExcel(exportCourses, classRows, exportGradebookByCourse, teacherName, schoolInfo)
     } catch (err) {
       console.error('Export failed:', err)
     } finally {
@@ -770,7 +731,7 @@ export default function ClassRecord() {
         const cid = String(course.id)
         const courseStudents = studentsByCourse[cid] || []
         if (!courseStudents.length) continue
-        const gradebook = gradebookByCourse[cid] || null
+        const gradebook = exportGradebookByCourse[cid] || null
         const sheetName = (course.course_code || course.course_name || 'SUBJ')
           .replace(/[^A-Za-z0-9_\-]/g, '_').slice(0, 28)
         buildDepEdSheet(ExcelJS, wb, sheetName, course, courseStudents, gradebook, teacherName, schoolInfo)
@@ -866,14 +827,11 @@ export default function ClassRecord() {
             <div>
               <h1 className="text-2xl font-bold text-gray-900">Class Record</h1>
               <p className="text-sm text-gray-600 mt-1">
-                View and manage student grades across all grading periods
+                Term grades are calculated automatically from the scores entered on the Grading page
+                (DepEd E-Class Record computation)
               </p>
             </div>
             <div className="flex items-center gap-2">
-              <Button variant="outline" className="gap-2">
-                <Save className="w-4 h-4" />
-                Save Changes
-              </Button>
               <Button
                 variant="outline"
                 className="gap-2 border-blue-300 text-blue-700 hover:bg-blue-50"
@@ -891,16 +849,19 @@ export default function ClassRecord() {
           </div>
 
           {/* Filters and Search */}
-          <div className="flex items-center gap-4">
-            <div className="flex-1 relative">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-              <Input
-                placeholder="Search by name or student ID..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-10"
-              />
-            </div>
+          <FilterBar
+            query={list.query}
+            onQueryChange={list.setQuery}
+            searchPlaceholder="Search by name or student ID..."
+            filters={list.barFilters}
+            values={list.values}
+            onValueChange={list.setValue}
+            onReset={list.reset}
+            activeCount={list.activeCount}
+            resultCount={filteredStudents.length}
+            totalCount={selectedCourseStudents.length}
+            className="mt-2"
+          >
             <div className="flex items-center gap-2">
               <Filter className="w-4 h-4 text-gray-600" />
               <select
@@ -913,7 +874,7 @@ export default function ClassRecord() {
                 ))}
               </select>
             </div>
-          </div>
+          </FilterBar>
         </div>
       </div>
 
@@ -925,9 +886,9 @@ export default function ClassRecord() {
               <div className="text-center">
                 <p className="text-sm text-gray-600 mb-1">1st Trimester</p>
                 <p className="text-2xl font-bold text-green-700">
-                  {calculateClassAverage('first').toFixed(1)}%
+                  {calculateClassAverage('first') !== null ? calculateClassAverage('first').toFixed(1) : '—'}
                 </p>
-                <p className="text-xs text-gray-500 mt-1">Class Average</p>
+                <p className="text-xs text-gray-500 mt-1">Class Average (Term Grade)</p>
               </div>
             </CardContent>
           </Card>
@@ -937,9 +898,9 @@ export default function ClassRecord() {
               <div className="text-center">
                 <p className="text-sm text-gray-600 mb-1">2nd Trimester</p>
                 <p className="text-2xl font-bold text-blue-700">
-                  {calculateClassAverage('second').toFixed(1)}%
+                  {calculateClassAverage('second') !== null ? calculateClassAverage('second').toFixed(1) : '—'}
                 </p>
-                <p className="text-xs text-gray-500 mt-1">Class Average</p>
+                <p className="text-xs text-gray-500 mt-1">Class Average (Term Grade)</p>
               </div>
             </CardContent>
           </Card>
@@ -949,9 +910,9 @@ export default function ClassRecord() {
               <div className="text-center">
                 <p className="text-sm text-gray-600 mb-1">3rd Trimester</p>
                 <p className="text-2xl font-bold text-purple-700">
-                  {calculateClassAverage('third').toFixed(1)}%
+                  {calculateClassAverage('third') !== null ? calculateClassAverage('third').toFixed(1) : '—'}
                 </p>
-                <p className="text-xs text-gray-500 mt-1">Class Average</p>
+                <p className="text-xs text-gray-500 mt-1">Class Average (Term Grade)</p>
               </div>
             </CardContent>
           </Card>
@@ -961,9 +922,9 @@ export default function ClassRecord() {
               <div className="text-center">
                 <p className="text-sm text-gray-600 mb-1">Final Grade</p>
                 <p className="text-2xl font-bold text-gray-900">
-                  {calculateClassAverage('final').toFixed(1)}%
+                  {calculateClassAverage('final') !== null ? calculateClassAverage('final').toFixed(1) : '—'}
                 </p>
-                <p className="text-xs text-gray-500 mt-1">Overall Average</p>
+                <p className="text-xs text-gray-500 mt-1">Average of Term Grades</p>
               </div>
             </CardContent>
           </Card>
@@ -982,7 +943,9 @@ export default function ClassRecord() {
                     Student Grade Records
                   </CardTitle>
                   <CardDescription>
-                    Showing {filteredStudents.length} student{filteredStudents.length !== 1 ? 's' : ''}
+                    Showing {filteredStudents.length} student{filteredStudents.length !== 1 ? 's' : ''} —
+                    term grades are transmuted automatically from the component scores entered
+                    on the Grading page. Enter or change scores there; this page recalculates.
                   </CardDescription>
                 </div>
                 <Badge variant="outline" className="text-sm">
@@ -1028,199 +991,68 @@ export default function ClassRecord() {
                           </div>
                         </td>
 
-                        {/* 1st Grading */}
+                        {/* 1st Trimester — computed from Grading page scores */}
                         <td className="py-4 px-4 text-center">
-                          {editingCell?.studentId === student.id && editingCell?.period === 'first' ? (
-                            <div className="flex items-center justify-center gap-1">
-                              <Input
-                                type="number"
-                                value={editValue}
-                                onChange={(e) => setEditValue(e.target.value)}
-                                className="w-20 h-8 text-center"
-                                min="0"
-                                max="100"
-                                autoFocus
-                              />
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                onClick={handleSaveGrade}
-                              >
-                                <Check className="w-4 h-4 text-green-600" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                onClick={handleCancelEdit}
-                              >
-                                <X className="w-4 h-4 text-red-600" />
-                              </Button>
-                            </div>
-                          ) : (
-                            <div className="flex items-center justify-center gap-2">
-                              <Badge
-                                variant={getGradeBadgeVariant(student.grades.first)}
-                                className="cursor-pointer"
-                                onClick={() => handleEditGrade(student.id, 'first', student.grades.first)}
-                              >
-                                <span className={getGradeColor(student.grades.first)}>
-                                  {student.grades.first?.toFixed(1) || 'N/A'}
-                                </span>
-                              </Badge>
-                              {getPerformanceIcon(student.grades.first)}
-                            </div>
-                          )}
+                          <div className="flex items-center justify-center gap-2">
+                            <Badge variant={getGradeBadgeVariant(student.grades.first)}>
+                              <span className={getGradeColor(student.grades.first)}>
+                                {student.grades.first ?? '—'}
+                              </span>
+                            </Badge>
+                            {getPerformanceIcon(student.grades.first)}
+                          </div>
                           <Progress
                             value={student.grades.first || 0}
                             className="mt-2 h-1"
                           />
                         </td>
 
-                        {/* 2nd Grading */}
+                        {/* 2nd Trimester — computed from Grading page scores */}
                         <td className="py-4 px-4 text-center">
-                          {editingCell?.studentId === student.id && editingCell?.period === 'second' ? (
-                            <div className="flex items-center justify-center gap-1">
-                              <Input
-                                type="number"
-                                value={editValue}
-                                onChange={(e) => setEditValue(e.target.value)}
-                                className="w-20 h-8 text-center"
-                                min="0"
-                                max="100"
-                                autoFocus
-                              />
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                onClick={handleSaveGrade}
-                              >
-                                <Check className="w-4 h-4 text-green-600" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                onClick={handleCancelEdit}
-                              >
-                                <X className="w-4 h-4 text-red-600" />
-                              </Button>
-                            </div>
-                          ) : (
-                            <div className="flex items-center justify-center gap-2">
-                              <Badge
-                                variant={getGradeBadgeVariant(student.grades.second)}
-                                className="cursor-pointer"
-                                onClick={() => handleEditGrade(student.id, 'second', student.grades.second)}
-                              >
-                                <span className={getGradeColor(student.grades.second)}>
-                                  {student.grades.second?.toFixed(1) || 'N/A'}
-                                </span>
-                              </Badge>
-                              {getPerformanceIcon(student.grades.second)}
-                            </div>
-                          )}
+                          <div className="flex items-center justify-center gap-2">
+                            <Badge variant={getGradeBadgeVariant(student.grades.second)}>
+                              <span className={getGradeColor(student.grades.second)}>
+                                {student.grades.second ?? '—'}
+                              </span>
+                            </Badge>
+                            {getPerformanceIcon(student.grades.second)}
+                          </div>
                           <Progress
                             value={student.grades.second || 0}
                             className="mt-2 h-1"
                           />
                         </td>
 
-                        {/* 3rd Grading */}
+                        {/* 3rd Trimester — computed from Grading page scores */}
                         <td className="py-4 px-4 text-center">
-                          {editingCell?.studentId === student.id && editingCell?.period === 'third' ? (
-                            <div className="flex items-center justify-center gap-1">
-                              <Input
-                                type="number"
-                                value={editValue}
-                                onChange={(e) => setEditValue(e.target.value)}
-                                className="w-20 h-8 text-center"
-                                min="0"
-                                max="100"
-                                autoFocus
-                              />
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                onClick={handleSaveGrade}
-                              >
-                                <Check className="w-4 h-4 text-green-600" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                onClick={handleCancelEdit}
-                              >
-                                <X className="w-4 h-4 text-red-600" />
-                              </Button>
-                            </div>
-                          ) : (
-                            <div className="flex items-center justify-center gap-2">
-                              <Badge
-                                variant={getGradeBadgeVariant(student.grades.third)}
-                                className="cursor-pointer"
-                                onClick={() => handleEditGrade(student.id, 'third', student.grades.third)}
-                              >
-                                <span className={getGradeColor(student.grades.third)}>
-                                  {student.grades.third?.toFixed(1) || 'N/A'}
-                                </span>
-                              </Badge>
-                              {getPerformanceIcon(student.grades.third)}
-                            </div>
-                          )}
+                          <div className="flex items-center justify-center gap-2">
+                            <Badge variant={getGradeBadgeVariant(student.grades.third)}>
+                              <span className={getGradeColor(student.grades.third)}>
+                                {student.grades.third ?? '—'}
+                              </span>
+                            </Badge>
+                            {getPerformanceIcon(student.grades.third)}
+                          </div>
                           <Progress
                             value={student.grades.third || 0}
                             className="mt-2 h-1"
                           />
                         </td>
 
-                        {/* Final Grade */}
+                        {/* Final Grade — average of the three term grades */}
                         <td className="py-4 px-4 text-center">
-                          {editingCell?.studentId === student.id && editingCell?.period === 'final' ? (
-                            <div className="flex items-center justify-center gap-1">
-                              <Input
-                                type="number"
-                                value={editValue}
-                                onChange={(e) => setEditValue(e.target.value)}
-                                className="w-20 h-8 text-center"
-                                min="0"
-                                max="100"
-                                autoFocus
-                              />
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                onClick={handleSaveGrade}
-                              >
-                                <Check className="w-4 h-4 text-green-600" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                onClick={handleCancelEdit}
-                              >
-                                <X className="w-4 h-4 text-red-600" />
-                              </Button>
-                            </div>
-                          ) : (
-                            <div className="flex items-center justify-center gap-2">
-                              <Badge
-                                variant={getGradeBadgeVariant(student.grades.final)}
-                                className="cursor-pointer font-bold"
-                                onClick={() => handleEditGrade(student.id, 'final', student.grades.final)}
-                              >
-                                <span className={getGradeColor(student.grades.final)}>
-                                  {student.grades.final?.toFixed(1) || 'N/A'}
-                                </span>
-                              </Badge>
-                              {getPerformanceIcon(student.grades.final)}
-                            </div>
+                          <div className="flex items-center justify-center gap-2">
+                            <Badge variant={getGradeBadgeVariant(student.grades.final)} className="font-bold">
+                              <span className={getGradeColor(student.grades.final)}>
+                                {student.grades.final ?? '—'}
+                              </span>
+                            </Badge>
+                            {getPerformanceIcon(student.grades.final)}
+                          </div>
+                          {student.finalDescriptor && (
+                            <Badge className={`mt-1 ${DESCRIPTOR_BADGES[student.finalDescriptor] || 'bg-gray-500'}`}>
+                              {student.finalDescriptor}
+                            </Badge>
                           )}
                           <Progress
                             value={student.grades.final || 0}

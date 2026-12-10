@@ -31,6 +31,7 @@ import {
 import { Button } from './ui/button'
 import { toast } from 'sonner'
 import { formatCourseLabel, getCourseCode, getCourseName } from '../lib/courseDisplay'
+import { FilterBar, useListFilters, gradeBand, GENDER_LABELS, normalizeGender } from './ui/listFilters'
 
 function getToken() {
   return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || ''
@@ -76,10 +77,35 @@ export default function Dashboard() {
       .finally(() => setLoading(false))
   }, [fetchDashboard])
 
+  // Advanced filtering across the dashboard analytics: search + performance
+  // band over every student, applied before all cards, charts and rankings.
+  const list = useListFilters(allStudents, {
+    search: (s, q) =>
+      [s.name, s.email, s.courseCode, s.courseName].some((f) => String(f || '').toLowerCase().includes(q)),
+    filters: [
+      {
+        key: 'band',
+        label: 'Performance',
+        allLabel: 'All Performance Levels',
+        value: (s) => gradeBand(s.averageGrade ?? null),
+        options: ['Excellent', 'Good', 'At Risk'],
+        labels: { Excellent: 'Excellent (90+)', Good: 'Good (75-89)', 'At Risk': 'At Risk (<75)' },
+      },
+      {
+        key: 'gender',
+        label: 'Gender',
+        allLabel: 'All Genders',
+        value: (s) => normalizeGender(s.gender),
+        options: ['male', 'female'],
+        labels: GENDER_LABELS,
+      },
+    ],
+  })
+
   const students = useMemo(() => {
-    if (selectedCourse === 'all') return allStudents
-    return allStudents.filter((s) => String(s.courseId) === String(selectedCourse))
-  }, [allStudents, selectedCourse])
+    if (selectedCourse === 'all') return list.filtered
+    return list.filtered.filter((s) => String(s.courseId) === String(selectedCourse))
+  }, [list.filtered, selectedCourse])
 
   const selectedCourseInfo = useMemo(
     () => courses.find((c) => String(c.id) === String(selectedCourse)),
@@ -99,8 +125,11 @@ export default function Dashboard() {
   )
 
   const averageClassGrade = useMemo(() => {
-    if (students.length === 0) return 0
-    return Math.round(students.reduce((sum, s) => sum + (s.averageGrade || 0), 0) / students.length)
+    // Average over students who actually have grade data — students with no
+    // entered scores carry no grade and must not pull the class average down.
+    const graded = students.filter((s) => s.status !== 'no-data')
+    if (graded.length === 0) return 0
+    return Math.round(graded.reduce((sum, s) => sum + (s.averageGrade || 0), 0) / graded.length)
   }, [students])
 
   const totalCompleted = useMemo(
@@ -252,6 +281,20 @@ export default function Dashboard() {
           )}
         </div>
 
+        <FilterBar
+          query={list.query}
+          onQueryChange={list.setQuery}
+          searchPlaceholder="Search students across the dashboard..."
+          filters={list.barFilters}
+          values={list.values}
+          onValueChange={list.setValue}
+          onReset={list.reset}
+          activeCount={list.activeCount}
+          resultCount={students.length}
+          totalCount={allStudents.length}
+          resultNoun="matched student"
+        />
+
         <Tabs value={selectedView} onValueChange={setSelectedView} className="mb-6">
           <TabsList>
             <TabsTrigger value="overview">Performance Overview</TabsTrigger>
@@ -259,7 +302,7 @@ export default function Dashboard() {
           </TabsList>
 
           <TabsContent value="overview" className="space-y-6 mt-6 relative">
-            {rankedStudents[0] && (
+            {rankedStudents[0] && rankedStudents[0].status !== 'no-data' && (
               <Card className="bg-gradient-to-r from-amber-50 to-yellow-50 border-amber-200">
                 <CardContent className="p-6">
                   <div className="flex items-center gap-4">

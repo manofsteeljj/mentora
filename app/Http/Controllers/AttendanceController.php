@@ -126,6 +126,7 @@ class AttendanceController extends Controller
                 'name' => $s->name,
                 'email' => $s->email,
                 'studentNumber' => $s->student_number,
+                'gender' => $s->gender,
             ])->values(),
             'records' => $records,
             'todayStats' => $todayStats,

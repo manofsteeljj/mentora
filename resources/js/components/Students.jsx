@@ -24,20 +24,48 @@ import {
   FileSpreadsheet
 } from 'lucide-react'
 import { Progress } from './ui/progress'
+import { FilterBar, useListFilters, gradeBand, GENDER_LABELS, normalizeGender } from './ui/listFilters'
+import StudentProfile from './StudentProfile'
+import {
+  computeStudentGrade,
+  computeFinalGrade,
+  descriptorFor,
+  getWeights,
+} from '../lib/depedGrading'
 
 function getToken() {
   return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || ''
 }
 
+const calculateWeightedAverage = (activities) => {
+  const totalWeight = activities.reduce((sum, a) => sum + (a.weight || 0), 0)
+  const weightedSum = activities.reduce((sum, a) => sum + ((a.score !== null && a.maxScore) ? (a.score / a.maxScore * 100 * (a.weight || 0)) : 0), 0)
+  if (totalWeight > 0) return weightedSum / totalWeight
+  // fallback to simple average if no weights
+  const scored = activities.filter(a => a.score !== null && a.maxScore)
+  if (scored.length === 0) return 0
+  return scored.reduce((acc, a) => acc + (a.score / a.maxScore * 100), 0) / scored.length
+}
+
+const calculateSimpleAverage = (activities) => {
+  const scored = activities.filter(a => a.score !== null && a.maxScore)
+  if (scored.length === 0) return 0
+  return scored.reduce((acc, a) => acc + (a.score / a.maxScore * 100), 0) / scored.length
+}
+
+// Trimester sections for grouping graded activities
+const PERIOD_SECTIONS = ['1st Trimester', '2nd Trimester', '3rd Trimester']
+
 export default function Students() {
   const [students, setStudents] = useState([])
-  const [searchQuery, setSearchQuery] = useState('')
-  const [selectedCourse, setSelectedCourse] = useState('')
   const [expandedStudents, setExpandedStudents] = useState(new Set())
   const [sortBy, setSortBy] = useState('name')
   const [loading, setLoading] = useState(true)
   const [importing, setImporting] = useState(false)
   const [error, setError] = useState(null)
+  const [selectedStudentId, setSelectedStudentId] = useState(null)
+  // Gradebook data per course per period: { [courseId]: { '1st': {assessments, grades}, … } }
+  const [gradebookByCourse, setGradebookByCourse] = useState({})
 
   const fileInputRef = useRef(null)
   const xlsxModuleRef = useRef(null)
@@ -74,7 +102,9 @@ export default function Students() {
           photoUrl: s.photoUrl || null,
           courseId: s.course?.id ? String(s.course.id) : '',
           courseLabel,
+          courseName: s.course?.course_name || '',
           section: s.course?.section || '',
+          gender: s.gender || '',
           activities: (s.activities || []).map((a) => ({
             id: a.id || a.assessmentId,
             title: a.title || 'Untitled',
@@ -103,6 +133,119 @@ export default function Students() {
     fetchStudents().catch(() => {})
   }, [fetchStudents])
 
+  // Fetch gradebook (the Grading page's scores) for every course that has
+  // students — this is the source of the actual weighted grades.
+  useEffect(() => {
+    const courseIds = [...new Set(students.map((s) => s.courseId).filter(Boolean))]
+    if (courseIds.length === 0) return
+
+    Promise.all(
+      courseIds.flatMap((cid) =>
+        ['1st', '2nd', '3rd'].map((period) =>
+          Promise.all([
+            fetch(`/api/gradebook/assessments?course_id=${encodeURIComponent(cid)}&grading_period=${encodeURIComponent(period)}`, {
+              headers: { Accept: 'application/json', 'X-CSRF-TOKEN': getToken() },
+              credentials: 'same-origin',
+            }).then((r) => (r.ok ? r.json() : { assessments: [] })),
+            fetch(`/api/gradebook/grades?course_id=${encodeURIComponent(cid)}&grading_period=${encodeURIComponent(period)}`, {
+              headers: { Accept: 'application/json', 'X-CSRF-TOKEN': getToken() },
+              credentials: 'same-origin',
+            }).then((r) => (r.ok ? r.json() : { grades: [] })),
+          ]).then(([aData, gData]) => ({
+            cid,
+            period,
+            assessments: aData.assessments || [],
+            grades: gData.grades || [],
+          }))
+        )
+      )
+    )
+      .then((results) => {
+        const map = {}
+        for (const r of results) {
+          if (!map[r.cid]) map[r.cid] = {}
+          map[r.cid][r.period] = { assessments: r.assessments, grades: r.grades }
+        }
+        setGradebookByCourse(map)
+      })
+      .catch(() => {})
+  }, [students])
+
+  // ─── Running DepEd weighted average per student (from the gradebook) ─────
+  const depedByStudent = useMemo(() => {
+    const PERIOD_KEYS = [['1st', 'first', '1st Trimester'], ['2nd', 'second', '2nd Trimester'], ['3rd', 'third', '3rd Trimester']]
+    const map = {}
+
+    for (const s of students) {
+      const periodBook = gradebookByCourse[s.courseId] || {}
+      const weights = getWeights(s.courseName)
+
+      // Pre-index scores: period -> studentId -> assessmentId -> score
+      const scoreIndex = {}
+      for (const [period] of PERIOD_KEYS) {
+        const data = periodBook[period]
+        if (!data) continue
+        const idx = {}
+        for (const g of data.grades) {
+          const sid = String(g.student_id)
+          if (!idx[sid]) idx[sid] = {}
+          idx[sid][g.assessment_id] = g.score
+        }
+        scoreIndex[period] = idx
+      }
+
+      const termGrades = { first: null, second: null, third: null }
+      const initialGrades = []
+      const gradebookItems = []
+      for (const [period, key, periodLabel] of PERIOD_KEYS) {
+        const data = periodBook[period]
+        if (!data || !data.assessments.length) continue
+        const result = computeStudentGrade(
+          data.assessments,
+          (aid) => {
+            const score = scoreIndex[period]?.[s.id]?.[aid]
+            return score != null ? Number(score) : null
+          },
+          weights
+        )
+        if (result.initialGrade !== null) initialGrades.push(result.initialGrade)
+        termGrades[key] = result.termGrade
+
+        // Individual scored assessments from the Grading page
+        for (const a of data.assessments) {
+          const score = scoreIndex[period]?.[s.id]?.[a.id]
+          if (score == null) continue
+          gradebookItems.push({
+            id: `${period}-${a.id}`,
+            title: a.name || 'Untitled',
+            type: a.type,
+            maxScore: Number(a.max_score || 0),
+            score: Number(score),
+            period: periodLabel,
+          })
+        }
+      }
+
+      // The DepEd weighted average: each trimester's Initial Grade is already
+      // the weighted (WW/PT/ST-TE) percentage; the running average spans the
+      // trimesters that have scores.
+      const weightedAvg = initialGrades.length > 0
+        ? Math.round((initialGrades.reduce((a, b) => a + b, 0) / initialGrades.length) * 100) / 100
+        : null
+
+      const final = computeFinalGrade([termGrades.first, termGrades.second, termGrades.third])
+
+      map[s.id] = {
+        weightedAvg,
+        termGrades,
+        final,
+        finalDescriptor: final != null ? descriptorFor(final) : '',
+        gradebookItems,
+      }
+    }
+    return map
+  }, [students, gradebookByCourse])
+
   const courseOptions = useMemo(() => {
     const byId = new Map()
     students.forEach((s) => {
@@ -112,18 +255,6 @@ export default function Students() {
     })
     return Array.from(byId.entries()).map(([id, label]) => ({ id, label }))
   }, [students])
-
-  // Auto-select first course once options load
-  useEffect(() => {
-    if (!selectedCourse && courseOptions.length > 0) {
-      setSelectedCourse(courseOptions[0].id)
-    }
-  }, [courseOptions, selectedCourse])
-
-  const selectedCourseOption = useMemo(
-    () => courseOptions.find((c) => c.id === selectedCourse),
-    [courseOptions, selectedCourse]
-  )
 
   const parseStudentsFromWorksheet = (xlsx, worksheet) => {
     const rows = xlsx.utils.sheet_to_json(worksheet, { defval: '' })
@@ -159,8 +290,8 @@ export default function Students() {
   }
 
   const handleImportClick = () => {
-    if (!selectedCourse) {
-      toast.error('Select a course before importing students.')
+    if (!list.values.course) {
+      toast.error('Select a course in the filters before importing students.')
       return
     }
     fileInputRef.current?.click?.()
@@ -195,7 +326,7 @@ export default function Students() {
         },
         credentials: 'same-origin',
         body: JSON.stringify({
-          course_id: Number(selectedCourse),
+          course_id: Number(list.values.course),
           students: rows,
         }),
       })
@@ -221,7 +352,7 @@ export default function Students() {
       const XLSX = await loadXlsx()
 
       // ── Metadata ──────────────────────────────────────────────────────────
-      const courseObj  = courseOptions.find(c => c.id === selectedCourse)
+      const courseObj  = courseOptions.find(c => c.id === list.values.course)
       const sampleSt   = filteredStudents[0]
       const section    = sampleSt?.section    || ''
       const courseLabel = sampleSt?.courseLabel || courseObj?.label || ''
@@ -341,44 +472,75 @@ export default function Students() {
     }
   }
 
-  const calculateWeightedAverage = (activities) => {
-    const totalWeight = activities.reduce((sum, a) => sum + (a.weight || 0), 0)
-    const weightedSum = activities.reduce((sum, a) => sum + ((a.score !== null && a.maxScore) ? (a.score / a.maxScore * 100 * (a.weight || 0)) : 0), 0)
-    if (totalWeight > 0) return weightedSum / totalWeight
-    // fallback to simple average if no weights
-    const scored = activities.filter(a => a.score !== null && a.maxScore)
-    if (scored.length === 0) return 0
-    return scored.reduce((acc, a) => acc + (a.score / a.maxScore * 100), 0) / scored.length
+  // The student's actual weighted average: the DepEd computation from the
+  // Grading page's gradebook scores, falling back to activity scores only
+  // when the course has no gradebook data at all.
+  const getStudentWeightedAverage = (student) => {
+    const deped = depedByStudent[student.id]
+    if (deped && deped.weightedAvg !== null) return deped.weightedAvg
+    if (student.activities.length > 0) return calculateWeightedAverage(student.activities)
+    return null
   }
 
-  const calculateSimpleAverage = (activities) => {
-    const scored = activities.filter(a => a.score !== null && a.maxScore)
-    if (scored.length === 0) return 0
-    return scored.reduce((acc, a) => acc + (a.score / a.maxScore * 100), 0) / scored.length
-  }
+  const list = useListFilters(students, {
+    search: (s, q) =>
+      [s.name, s.studentId, s.email, s.courseLabel, s.section].some((f) =>
+        String(f || '').toLowerCase().includes(q)
+      ),
+    filters: [
+      {
+        key: 'course',
+        label: 'Course',
+        allLabel: 'All Courses',
+        value: (s) => s.courseId,
+        options: courseOptions.map((c) => c.id),
+        labels: Object.fromEntries(courseOptions.map((c) => [c.id, c.label])),
+      },
+      {
+        key: 'section',
+        label: 'Section',
+        allLabel: 'All Sections',
+        value: (s) => s.section,
+      },
+      {
+        key: 'gender',
+        label: 'Gender',
+        allLabel: 'All Genders',
+        value: (s) => normalizeGender(s.gender),
+        options: ['male', 'female'],
+        labels: GENDER_LABELS,
+      },
+      {
+        key: 'band',
+        label: 'Performance',
+        allLabel: 'All Performance Levels',
+        value: (s) =>
+          gradeBand(getStudentWeightedAverage(s), [90, 80, 70], ['Excellent', 'Good', 'Average', 'At Risk']),
+        options: ['Excellent', 'Good', 'Average', 'At Risk'],
+        labels: {
+          Excellent: 'Excellent (90%+)',
+          Good: 'Good (80-89%)',
+          Average: 'Average (70-79%)',
+          'At Risk': 'Below 70%',
+        },
+      },
+    ],
+  })
 
-  const getFilteredStudents = () => {
-    let filtered = selectedCourse
-      ? students.filter(s => s.courseId === selectedCourse)
-      : []
+  const selectedCourseOption = courseOptions.find((c) => c.id === list.values.course)
 
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase()
-      filtered = filtered.filter(s =>
-        (s.name || '').toLowerCase().includes(q) ||
-        (s.studentId || '').toLowerCase().includes(q) ||
-        (s.email || '').toLowerCase().includes(q)
-      )
-    }
-
-    filtered = [...filtered].sort((a, b) => {
-      if (sortBy === 'name') return a.name.localeCompare(b.name)
-      if (sortBy === 'average') return calculateWeightedAverage(b.activities) - calculateWeightedAverage(a.activities)
-      return (a.studentId || '').localeCompare(b.studentId || '')
-    })
-
-    return filtered
-  }
+  const filteredStudents = useMemo(() => {
+    const sorted = [...list.filtered]
+    if (sortBy === 'name') sorted.sort((a, b) => a.name.localeCompare(b.name))
+    else if (sortBy === 'average') {
+      sorted.sort((a, b) => {
+        const avA = getStudentWeightedAverage(a)
+        const avB = getStudentWeightedAverage(b)
+        return (avB ?? -1) - (avA ?? -1)
+      })
+    } else sorted.sort((a, b) => (a.studentId || '').localeCompare(b.studentId || ''))
+    return sorted
+  }, [list.filtered, sortBy])
 
   const toggleStudentExpanded = (studentId) => {
     setExpandedStudents(prev => {
@@ -390,6 +552,7 @@ export default function Students() {
   }
 
   const getAverageColor = (average) => {
+    if (average === null || average === undefined) return 'text-gray-400'
     if (average >= 90) return 'text-green-700'
     if (average >= 80) return 'text-blue-600'
     if (average >= 70) return 'text-yellow-600'
@@ -397,6 +560,7 @@ export default function Students() {
   }
 
   const getAverageBgColor = (average) => {
+    if (average === null || average === undefined) return 'bg-gray-100'
     if (average >= 90) return 'bg-green-100'
     if (average >= 80) return 'bg-blue-100'
     if (average >= 70) return 'bg-yellow-100'
@@ -404,6 +568,7 @@ export default function Students() {
   }
 
   const getPerformanceTrend = (average) => {
+    if (average === null || average === undefined) return { icon: Minus, color: 'text-gray-400', label: 'No grades yet' }
     if (average >= 90) return { icon: TrendingUp, color: 'text-green-600', label: 'Excellent' }
     if (average >= 80) return { icon: TrendingUp, color: 'text-blue-600', label: 'Good' }
     if (average >= 70) return { icon: Minus, color: 'text-yellow-600', label: 'Average' }
@@ -421,14 +586,25 @@ export default function Students() {
     }
   }
 
-  const filteredStudents = getFilteredStudents()
-
   const totalStudents = filteredStudents.length
-  const overallAverage = totalStudents > 0
-    ? filteredStudents.reduce((sum, s) => sum + calculateWeightedAverage(s.activities), 0) / totalStudents
-    : 0
-  const excellentCount = filteredStudents.filter(s => calculateWeightedAverage(s.activities) >= 90).length
-  const strugglingCount = filteredStudents.filter(s => calculateWeightedAverage(s.activities) < 70).length
+  const averages = filteredStudents
+    .map(s => getStudentWeightedAverage(s))
+    .filter(avg => avg !== null && avg !== undefined)
+  const overallAverage = averages.length > 0
+    ? averages.reduce((sum, avg) => sum + avg, 0) / averages.length
+    : null
+  const excellentCount = averages.filter(avg => avg >= 90).length
+  const strugglingCount = averages.filter(avg => avg < 70).length
+
+  // ─── Student profile view ────────────────────────────────────────────────
+  if (selectedStudentId) {
+    return (
+      <StudentProfile
+        studentId={selectedStudentId}
+        onBack={() => setSelectedStudentId(null)}
+      />
+    )
+  }
 
   if (loading) {
     return (
@@ -459,7 +635,7 @@ export default function Students() {
             </CardHeader>
             <CardContent>
               <div className="text-2xl font-bold text-blue-600">{totalStudents}</div>
-              <p className="text-xs text-gray-600 mt-1">in {selectedCourseOption?.label || '—'}</p>
+              <p className="text-xs text-gray-600 mt-1">in {selectedCourseOption?.label || 'all courses'}</p>
             </CardContent>
           </Card>
 
@@ -471,7 +647,9 @@ export default function Students() {
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold text-green-600">{overallAverage.toFixed(1)}%</div>
+              <div className="text-2xl font-bold text-green-600">
+                {overallAverage !== null ? `${overallAverage.toFixed(1)}%` : '—'}
+              </div>
               <p className="text-xs text-gray-600 mt-1">weighted average</p>
             </CardContent>
           </Card>
@@ -516,21 +694,19 @@ export default function Students() {
                 Export Students
               </Button>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="relative">
-                <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
-                <Input type="text" placeholder="Search by name, ID, or email..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="pl-10" />
-              </div>
-
-              <div className="relative">
-                <Filter className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
-                <select value={selectedCourse} onChange={(e) => setSelectedCourse(e.target.value)} className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500">
-                  {courseOptions.map(course => (
-                    <option key={course.id} value={course.id}>{course.label}</option>
-                  ))}
-                </select>
-              </div>
-
+            <FilterBar
+              query={list.query}
+              onQueryChange={list.setQuery}
+              searchPlaceholder="Search by name, ID, or email..."
+              filters={list.barFilters}
+              values={list.values}
+              onValueChange={list.setValue}
+              onReset={list.reset}
+              activeCount={list.activeCount}
+              resultCount={filteredStudents.length}
+              totalCount={students.length}
+              className=""
+            >
               <div className="relative">
                 <BookOpen className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
                 <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500">
@@ -539,7 +715,7 @@ export default function Students() {
                   <option value="id">Sort by Student ID</option>
                 </select>
               </div>
-            </div>
+            </FilterBar>
           </CardContent>
         </Card>
 
@@ -550,13 +726,22 @@ export default function Students() {
                 <div className="text-center text-gray-500 py-8">
                   <User className="w-12 h-12 mx-auto mb-3 text-gray-400" />
                   <p>No students found matching your criteria.</p>
+                  {list.activeCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={list.reset}
+                      className="mt-3 text-sm text-green-700 underline underline-offset-2 hover:text-green-800"
+                    >
+                      Clear all filters
+                    </button>
+                  )}
                 </div>
               </CardContent>
             </Card>
           ) : (
             filteredStudents.map((student) => {
-              const weightedAverage = calculateWeightedAverage(student.activities)
-              const simpleAverage = calculateSimpleAverage(student.activities)
+              const weightedAverage = getStudentWeightedAverage(student)
+              const deped = depedByStudent[student.id]
               const isExpanded = expandedStudents.has(student.id)
               const trend = getPerformanceTrend(weightedAverage)
               const TrendIcon = trend.icon
@@ -571,7 +756,16 @@ export default function Students() {
                             <User className="w-5 h-5 text-green-700" />
                           </div>
                           <div>
-                            <CardTitle className="text-lg">{student.name}</CardTitle>
+                            <CardTitle className="text-lg">
+                              <button
+                                type="button"
+                                className="text-left text-green-700 hover:text-green-800 hover:underline underline-offset-2 cursor-pointer transition-colors"
+                                onClick={() => setSelectedStudentId(student.id)}
+                                title="View student profile"
+                              >
+                                {student.name}
+                              </button>
+                            </CardTitle>
                             <CardDescription className="flex items-center gap-3 mt-1">
                               <span className="flex items-center gap-1">
                                 <span className="font-medium">{student.studentId}</span>
@@ -596,8 +790,10 @@ export default function Students() {
                             <TrendIcon className={`w-4 h-4 ${trend.color}`} />
                             <span className={`text-xs font-medium ${trend.color}`}>{trend.label}</span>
                           </div>
-                          <div className={`text-2xl font-bold ${getAverageColor(weightedAverage)}`}>{weightedAverage.toFixed(1)}%</div>
-                          <div className="text-xs text-gray-600">weighted avg</div>
+                          <div className={`text-2xl font-bold ${getAverageColor(weightedAverage)}`}>
+                            {weightedAverage !== null ? `${weightedAverage.toFixed(1)}%` : '—'}
+                          </div>
+                          <div className="text-xs text-gray-600">weighted avg (DepEd)</div>
                         </div>
 
                         <Button variant="outline" size="sm" onClick={() => toggleStudentExpanded(student.id)}>
@@ -623,20 +819,34 @@ export default function Students() {
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pb-4 border-b">
                           <div className={`rounded-lg p-4 ${getAverageBgColor(weightedAverage)}`}>
                             <div className="text-sm text-gray-600 mb-1">Weighted Average</div>
-                            <div className={`text-2xl font-bold ${getAverageColor(weightedAverage)}`}>{weightedAverage.toFixed(2)}%</div>
-                            <div className="text-xs text-gray-600 mt-1">based on activity weights</div>
+                            <div className={`text-2xl font-bold ${getAverageColor(weightedAverage)}`}>
+                              {weightedAverage !== null ? `${weightedAverage.toFixed(2)}%` : '—'}
+                            </div>
+                            <div className="text-xs text-gray-600 mt-1">DepEd WW/PT/ST-TE computation</div>
                           </div>
 
-                          <div className={`rounded-lg p-4 ${getAverageBgColor(simpleAverage)}`}>
-                            <div className="text-sm text-gray-600 mb-1">Simple Average</div>
-                            <div className={`text-2xl font-bold ${getAverageColor(simpleAverage)}`}>{simpleAverage.toFixed(2)}%</div>
-                            <div className="text-xs text-gray-600 mt-1">unweighted calculation</div>
+                          <div className={`rounded-lg p-4 ${getAverageBgColor(deped?.final ?? null)}`}>
+                            <div className="text-sm text-gray-600 mb-1">Final Grade</div>
+                            <div className={`text-2xl font-bold ${getAverageColor(deped?.final ?? null)}`}>
+                              {deped?.final ?? '—'}
+                            </div>
+                            <div className="text-xs text-gray-600 mt-1">
+                              {deped?.finalDescriptor
+                                ? `Transmuted — ${deped.finalDescriptor}`
+                                : 'average of the three term grades'}
+                            </div>
                           </div>
 
                           <div className="rounded-lg p-4 bg-gray-100">
-                            <div className="text-sm text-gray-600 mb-1">Activities Completed</div>
-                            <div className="text-2xl font-bold text-gray-900">{student.activities.length}</div>
-                            <div className="text-xs text-gray-600 mt-1">graded submissions</div>
+                            <div className="text-sm text-gray-600 mb-1">Term Grades</div>
+                            <div className="text-sm font-bold text-gray-900 space-x-1">
+                              <span>1st: {deped?.termGrades?.first ?? '—'}</span>
+                              <span className="text-gray-400">·</span>
+                              <span>2nd: {deped?.termGrades?.second ?? '—'}</span>
+                              <span className="text-gray-400">·</span>
+                              <span>3rd: {deped?.termGrades?.third ?? '—'}</span>
+                            </div>
+                            <div className="text-xs text-gray-600 mt-1">{student.activities.length} graded submissions</div>
                           </div>
                         </div>
 
@@ -646,38 +856,97 @@ export default function Students() {
                             Graded Activities
                           </h4>
                           <div className="space-y-3">
-                            {student.activities.map((activity) => {
-                              const percentage = (activity.score !== null && activity.maxScore) ? (activity.score / activity.maxScore) * 100 : 0
-                              return (
-                                <div key={activity.id} className="bg-white rounded-lg border border-gray-200 p-4 hover:border-green-300 transition-colors">
-                                  <div className="flex items-start justify-between mb-2">
-                                    <div className="flex-1">
-                                      <div className="flex items-center gap-2 mb-1">
-                                        <h5 className="font-medium text-gray-900">{activity.title}</h5>
-                                        <Badge className={getTypeColor(activity.type)}>{activity.type}</Badge>
-                                      </div>
-                                      <div className="flex items-center gap-3 text-sm text-gray-600">
-                                        <span className="flex items-center gap-1">
-                                          <Calendar className="w-3 h-3" />
-                                          {activity.submittedDate ? new Date(activity.submittedDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—'}
+                            {(deped?.gradebookItems?.length || 0) > 0 ? (
+                              PERIOD_SECTIONS.map((periodLabel, idx) => {
+                                const items = deped.gradebookItems.filter((i) => i.period === periodLabel)
+                                if (items.length === 0) return null
+                                const termKey = ['first', 'second', 'third'][idx]
+                                const termGrade = deped.termGrades?.[termKey] ?? null
+                                return (
+                                  <div key={periodLabel} className="mb-2">
+                                    <div className="flex items-center gap-2 mb-2 mt-1">
+                                      <h5 className="text-sm font-bold text-gray-700 uppercase tracking-wide flex items-center gap-2">
+                                        <Calendar className="w-3.5 h-3.5 text-green-700" />
+                                        {periodLabel}
+                                      </h5>
+                                      <Badge variant="outline">{items.length} scored</Badge>
+                                      {termGrade != null && (
+                                        <span className="text-xs font-medium text-gray-600">
+                                          Term Grade: <span className={`font-bold ${getAverageColor(termGrade)}`}>{termGrade}</span>
                                         </span>
-                                        <span>•</span>
-                                        <span className="font-medium">Weight: {activity.weight || 0}%</span>
+                                      )}
+                                    </div>
+                                    <div className="space-y-3">
+                                      {items.map((item) => {
+                                        const percentage = item.maxScore ? (item.score / item.maxScore) * 100 : 0
+                                        return (
+                                          <div key={item.id} className="bg-white rounded-lg border border-gray-200 p-4 hover:border-green-300 transition-colors">
+                                            <div className="flex items-start justify-between mb-2">
+                                              <div className="flex-1">
+                                                <div className="flex items-center gap-2 mb-1">
+                                                  <h5 className="font-medium text-gray-900">{item.title}</h5>
+                                                  <Badge className={getTypeColor(item.type)}>{item.type}</Badge>
+                                                </div>
+                                                <div className="flex items-center gap-3 text-sm text-gray-600">
+                                                  <span className="flex items-center gap-1">
+                                                    <Calendar className="w-3 h-3" />
+                                                    Score from the Grading page
+                                                  </span>
+                                                </div>
+                                              </div>
+
+                                              <div className="text-right ml-4">
+                                                <div className={`text-xl font-bold ${getAverageColor(percentage)}`}>{item.score}/{item.maxScore}</div>
+                                                <div className={`text-sm font-medium ${getAverageColor(percentage)}`}>{percentage.toFixed(1)}%</div>
+                                              </div>
+                                            </div>
+
+                                            <div className="mt-3">
+                                              <Progress value={percentage} className={`${percentage >= 90 ? 'bg-green-200' : percentage >= 80 ? 'bg-blue-200' : percentage >= 70 ? 'bg-yellow-200' : 'bg-red-200'} h-2`} />
+                                            </div>
+                                          </div>
+                                        )
+                                      })}
+                                    </div>
+                                  </div>
+                                )
+                              })
+                            ) : student.activities.length > 0 ? (
+                              student.activities.map((activity) => {
+                                const percentage = (activity.score !== null && activity.maxScore) ? (activity.score / activity.maxScore) * 100 : 0
+                                return (
+                                  <div key={activity.id} className="bg-white rounded-lg border border-gray-200 p-4 hover:border-green-300 transition-colors">
+                                    <div className="flex items-start justify-between mb-2">
+                                      <div className="flex-1">
+                                        <div className="flex items-center gap-2 mb-1">
+                                          <h5 className="font-medium text-gray-900">{activity.title}</h5>
+                                          <Badge className={getTypeColor(activity.type)}>{activity.type}</Badge>
+                                        </div>
+                                        <div className="flex items-center gap-3 text-sm text-gray-600">
+                                          <span className="flex items-center gap-1">
+                                            <Calendar className="w-3 h-3" />
+                                            {activity.submittedDate ? new Date(activity.submittedDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—'}
+                                          </span>
+                                          <span>•</span>
+                                          <span className="font-medium">Weight: {activity.weight || 0}%</span>
+                                        </div>
+                                      </div>
+
+                                      <div className="text-right ml-4">
+                                        <div className={`text-xl font-bold ${getAverageColor(percentage)}`}>{activity.score !== null ? `${activity.score}/${activity.maxScore}` : '—'}</div>
+                                        <div className={`text-sm font-medium ${getAverageColor(percentage)}`}>{percentage.toFixed(1)}%</div>
                                       </div>
                                     </div>
 
-                                    <div className="text-right ml-4">
-                                      <div className={`text-xl font-bold ${getAverageColor(percentage)}`}>{activity.score !== null ? `${activity.score}/${activity.maxScore}` : '—'}</div>
-                                      <div className={`text-sm font-medium ${getAverageColor(percentage)}`}>{percentage.toFixed(1)}%</div>
+                                    <div className="mt-3">
+                                      <Progress value={percentage} className={`${percentage >= 90 ? 'bg-green-200' : percentage >= 80 ? 'bg-blue-200' : percentage >= 70 ? 'bg-yellow-200' : 'bg-red-200'} h-2`} />
                                     </div>
                                   </div>
-
-                                  <div className="mt-3">
-                                    <Progress value={percentage} className={`${percentage >= 90 ? 'bg-green-200' : percentage >= 80 ? 'bg-blue-200' : percentage >= 70 ? 'bg-yellow-200' : 'bg-red-200'} h-2`} />
-                                  </div>
-                                </div>
-                              )
-                            })}
+                                )
+                              })
+                            ) : (
+                              <p className="text-sm text-gray-500 py-6 text-center">No graded activities yet.</p>
+                            )}
                           </div>
                         </div>
                       </div>

@@ -214,6 +214,7 @@ Route::middleware('auth')->group(function () {
 
     // Students API
     Route::get('/api/students', [StudentController::class, 'index'])->name('api.students.index');
+    Route::get('/api/students/{student}/profile', [StudentController::class, 'profile'])->name('api.students.profile');
     Route::post('/api/students/{student}/drop', [StudentController::class, 'drop'])->name('api.students.drop');
     Route::post('/api/students/{student}/reinstate', [StudentController::class, 'reinstate'])->name('api.students.reinstate');
     Route::get('/api/admin/students', [StudentController::class, 'adminIndex'])->name('api.admin.students.index');

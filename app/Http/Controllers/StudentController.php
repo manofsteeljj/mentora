@@ -2,7 +2,10 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Attendance;
 use App\Models\Course;
+use App\Models\GradebookAssessment;
+use App\Models\GradebookGrade;
 use App\Models\Student;
 use App\Models\Assessment;
 use Illuminate\Http\JsonResponse;
@@ -98,6 +101,7 @@ class StudentController extends Controller
                 'email'       => $s->email,
                 'photoUrl'    => $s->photo_url,
                 'studentNumber' => $s->student_number,
+                'gender'      => $s->gender,
                 'status'      => $s->status ?? 'enrolled',
                 'droppedAt'   => $s->dropped_at?->toISOString(),
                 'dropReason'  => $s->drop_reason,
@@ -116,6 +120,154 @@ class StudentController extends Controller
         return response()->json([
             'students' => $students,
             'total'    => $students->count(),
+        ]);
+    }
+
+    /**
+     * Full profile for one student: info, graded activities, gradebook
+     * data per trimester (for the DepEd E-Class Record computation), and
+     * attendance records with aggregates.
+     */
+    public function profile(Request $request, Student $student): JsonResponse
+    {
+        $user = $request->user();
+
+        $course = $student->course;
+        if (!$course || $course->user_id !== $user->id) {
+            return response()->json(['message' => 'Student not found.'], 404);
+        }
+
+        // ── Gradebook per trimester (DepEd computation happens on the client) ──
+        // The gradebook (the Grading page) is the source of truth for grades:
+        // every assessment the student has a score for also surfaces as a
+        // graded activity on the profile.
+        $gradebook = [];
+        $gradebookActivities = collect();
+        foreach (['1st', '2nd', '3rd'] as $period) {
+            $assessments = GradebookAssessment::query()
+                ->where('course_id', $course->id)
+                ->where('grading_period', $period)
+                ->orderBy('created_at')
+                ->get(['id', 'name', 'type', 'max_score', 'weight', 'created_at']);
+
+            $grades = GradebookGrade::query()
+                ->where('student_id', $student->id)
+                ->whereIn('assessment_id', $assessments->pluck('id'))
+                ->get(['assessment_id', 'score', 'updated_at'])
+                ->keyBy('assessment_id');
+
+            $gradebook[$period] = [
+                'assessments' => $assessments,
+                'grades'      => $grades->values(),
+            ];
+
+            foreach ($assessments as $assessment) {
+                $grade = $grades->get($assessment->id);
+                if (!$grade || $grade->score === null) continue;
+
+                $gradebookActivities->push([
+                    'id'            => 'gradebook-' . $assessment->id,
+                    'assessmentId'  => $assessment->id,
+                    'title'         => $assessment->name ?: 'Untitled',
+                    'type'          => ucfirst((string) $assessment->type),
+                    'score'         => (float) $grade->score,
+                    'maxScore'      => (float) $assessment->max_score,
+                    'gradingPeriod' => $period,
+                    'submittedDate' => $grade->updated_at?->toISOString() ?? $assessment->created_at?->toISOString(),
+                    'state'         => 'graded',
+                    'late'          => false,
+                    'feedback'      => null,
+                ]);
+            }
+        }
+
+        // ── Graded activities ────────────────────────────────────────────────
+        // Gradebook scores first, then any online submissions.
+        $student->loadMissing([
+            'submissions.assessment:id,course_id,title,type,max_points,total_points,due_date,state',
+        ]);
+
+        $submissionActivities = $student->submissions->map(function ($sub) {
+            $assessment = $sub->assessment;
+            $maxPoints = $assessment->max_points ?? $assessment->total_points ?? 100;
+
+            $score = null;
+            if ($sub->assigned_grade !== null) {
+                $score = (float) $sub->assigned_grade;
+            } elseif ($sub->draft_grade !== null) {
+                $score = (float) $sub->draft_grade;
+            }
+
+            return [
+                'id'            => $sub->id,
+                'assessmentId'  => $assessment?->id,
+                'title'         => $assessment?->title ?? 'Untitled',
+                'type'          => $assessment?->type ?? 'Assignment',
+                'score'         => $score,
+                'maxScore'      => $maxPoints,
+                'submittedDate' => $sub->submitted_at?->toISOString() ?? $sub->created_at?->toISOString(),
+                'state'         => $sub->state,
+                'late'          => (bool) $sub->late,
+                'feedback'      => $sub->feedback,
+            ];
+        });
+
+        $activities = $gradebookActivities
+            ->merge($submissionActivities)
+            ->values()
+            ->toArray();
+
+        // ── Attendance ───────────────────────────────────────────────────────
+        $attendanceRows = Attendance::where('student_id', $student->id)
+            ->where('course_id', $course->id)
+            ->orderByDesc('date')
+            ->get(['date', 'status', 'remarks']);
+
+        $counts = ['present' => 0, 'absent' => 0, 'late' => 0, 'excused' => 0];
+        foreach ($attendanceRows as $row) {
+            if (isset($counts[$row->status])) {
+                $counts[$row->status]++;
+            }
+        }
+        $total = array_sum($counts);
+        $attendanceRate = $total > 0
+            ? (int) round((($counts['present'] + $counts['excused']) / $total) * 100)
+            : null;
+
+        return response()->json([
+            'student' => [
+                'id'            => (string) $student->id,
+                'name'          => $student->name,
+                'email'         => $student->email,
+                'studentNumber' => $student->student_number,
+                'photoUrl'      => $student->photo_url,
+                'gender'        => $student->gender,
+                'status'        => $student->status ?? 'enrolled',
+                'enrolledAt'     => $student->created_at?->toDateString(),
+            ],
+            'course' => [
+                'id'          => (string) $course->id,
+                'code'        => $course->course_code,
+                'name'        => $course->course_name,
+                'section'     => $course->section,
+            ],
+            'activities' => $activities,
+            'gradebook'  => $gradebook,
+            'attendance' => [
+                'records' => $attendanceRows->map(fn ($row) => [
+                    'date'    => $row->date instanceof \Carbon\Carbon ? $row->date->toDateString() : (string) $row->date,
+                    'status'  => $row->status,
+                    'remarks' => $row->remarks,
+                ])->values(),
+                'stats' => [
+                    'present'        => $counts['present'],
+                    'absent'         => $counts['absent'],
+                    'late'           => $counts['late'],
+                    'excused'        => $counts['excused'],
+                    'total'          => $total,
+                    'attendanceRate' => $attendanceRate,
+                ],
+            ],
         ]);
     }
 
@@ -185,6 +337,7 @@ class StudentController extends Controller
                 'name' => (string) $student->name,
                 'studentId' => (string) ($student->student_number ?? $student->id),
                 'email' => (string) ($student->email ?? ''),
+                'gender' => $student->gender,
                 'course' => $courseCode !== 'N/A' ? "{$courseName} ({$courseCode})" : $courseName,
                 'section' => (string) ($course?->section ?? 'N/A'),
                 'department' => $this->inferDepartmentName($course),

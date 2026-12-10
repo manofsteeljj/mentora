@@ -31,6 +31,7 @@ import {
 import { Textarea } from './ui/textarea'
 import { Progress } from './ui/progress'
 import { formatCourseLabel } from '../lib/courseDisplay'
+import { FilterBar, useListFilters, GENDER_LABELS, normalizeGender } from './ui/listFilters'
 import OnlyOfficeEditor from './OnlyOfficeEditor'
 
 export default function Attendance() {
@@ -83,6 +84,24 @@ export default function Attendance() {
     const data = await res.json()
     setStudents(data.students || [])
   }, [])
+
+  // Advanced filtering over the attendance list (search, gender).
+  const list = useListFilters(students, {
+    search: (s, q) =>
+      [s.name, s.email, s.studentNumber || s.student_number].some((f) =>
+        String(f || '').toLowerCase().includes(q)
+      ),
+    filters: [
+      {
+        key: 'gender',
+        label: 'Gender',
+        allLabel: 'All Genders',
+        value: (s) => normalizeGender(s.gender),
+        options: ['male', 'female'],
+        labels: GENDER_LABELS,
+      },
+    ],
+  })
 
   const fetchAttendance = useCallback(async (courseId, date) => {
     if (!courseId || !date) return
@@ -486,8 +505,21 @@ export default function Attendance() {
             </div>
           </CardHeader>
           <CardContent>
+            <FilterBar
+              query={list.query}
+              onQueryChange={list.setQuery}
+              searchPlaceholder="Search student in attendance list..."
+              filters={list.barFilters}
+              values={list.values}
+              onValueChange={list.setValue}
+              onReset={list.reset}
+              activeCount={list.activeCount}
+              resultCount={list.filtered.length}
+              totalCount={students.length}
+              className="mb-4"
+            />
             <div className="space-y-2">
-              {students.map((student) => {
+              {list.filtered.map((student) => {
                 const attendance = getAttendanceForDate(student.id)
                 const stats = getAttendanceStats(student.id)
                 const isExpanded = expandedStudent === student.id

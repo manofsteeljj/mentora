@@ -15,6 +15,7 @@ import {
   DialogHeader, DialogTitle,
 } from './ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
+import { FilterBar, useListFilters } from './ui/listFilters'
 
 function getToken() {
   return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || ''
@@ -220,9 +221,6 @@ function PendingApprovals({ pendingCount, onCountChange }) {
 export default function AdminFaculty() {
   const [faculty, setFaculty]                   = useState([])
   const [loading, setLoading]                   = useState(true)
-  const [searchQuery, setSearchQuery]           = useState('')
-  const [selectedDepartment, setSelectedDepartment] = useState('All Departments')
-  const [selectedPosition, setSelectedPosition] = useState('All Positions')
   const [expandedFaculty, setExpandedFaculty]   = useState(null)
   const [pendingCount, setPendingCount]         = useState(0)
   const [activeTab, setActiveTab]               = useState('faculty')
@@ -254,29 +252,21 @@ export default function AdminFaculty() {
       .catch(() => {})
   }, [])
 
-  const departments = useMemo(
-    () => ['All Departments', ...Array.from(new Set(faculty.map(f => f.department).filter(Boolean)))],
-    [faculty]
-  )
-  const positions = useMemo(
-    () => ['All Positions', ...Array.from(new Set(faculty.map(f => f.position).filter(Boolean)))],
-    [faculty]
-  )
+  // Advanced filtering: search + department, position, status.
+  const list = useListFilters(faculty, {
+    search: (member, q) =>
+      [member.name, member.employeeId, member.email].some((f) =>
+        String(f || '').toLowerCase().includes(q)
+      ) ||
+      (Array.isArray(member.courses) && member.courses.some((c) => String(c).toLowerCase().includes(q))),
+    filters: [
+      { key: 'department', label: 'Department', allLabel: 'All Departments', value: (m) => m.department },
+      { key: 'position', label: 'Position', allLabel: 'All Positions', value: (m) => m.position },
+      { key: 'status', label: 'Status', allLabel: 'All Status', value: (m) => m.status },
+    ],
+  })
 
-  const filteredFaculty = useMemo(() =>
-    faculty.filter(member => {
-      const q = searchQuery.toLowerCase()
-      const matchesSearch = !searchQuery
-        || String(member.name || '').toLowerCase().includes(q)
-        || String(member.employeeId || '').toLowerCase().includes(q)
-        || String(member.email || '').toLowerCase().includes(q)
-        || (Array.isArray(member.courses) && member.courses.some(c => String(c).toLowerCase().includes(q)))
-      const matchesDept = selectedDepartment === 'All Departments' || member.department === selectedDepartment
-      const matchesPos  = selectedPosition   === 'All Positions'   || member.position   === selectedPosition
-      return matchesSearch && matchesDept && matchesPos
-    }),
-    [faculty, searchQuery, selectedDepartment, selectedPosition]
-  )
+  const filteredFaculty = list.filtered
 
   const handleExport = () => {
     const rows = filteredFaculty.map(f => ({
@@ -381,42 +371,19 @@ export default function AdminFaculty() {
 
           {/* ── Faculty directory tab ── */}
           <TabsContent value="faculty">
-            {/* Filters */}
-            <Card className="mb-5">
-              <CardContent className="pt-5">
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <div className="relative">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <Input
-                      placeholder="Search name, ID, email, course…"
-                      value={searchQuery}
-                      onChange={e => setSearchQuery(e.target.value)}
-                      className="pl-10"
-                    />
-                  </div>
-                  <div className="relative">
-                    <Filter className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <select
-                      value={selectedDepartment}
-                      onChange={e => setSelectedDepartment(e.target.value)}
-                      className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 text-sm"
-                    >
-                      {departments.map(d => <option key={d}>{d}</option>)}
-                    </select>
-                  </div>
-                  <div className="relative">
-                    <Filter className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <select
-                      value={selectedPosition}
-                      onChange={e => setSelectedPosition(e.target.value)}
-                      className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 text-sm"
-                    >
-                      {positions.map(p => <option key={p}>{p}</option>)}
-                    </select>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
+            <FilterBar
+              query={list.query}
+              onQueryChange={list.setQuery}
+              searchPlaceholder="Search name, ID, email, course…"
+              filters={list.barFilters}
+              values={list.values}
+              onValueChange={list.setValue}
+              onReset={list.reset}
+              activeCount={list.activeCount}
+              resultCount={filteredFaculty.length}
+              totalCount={faculty.length}
+              className=""
+            />
 
             {/* Faculty list */}
             <div className="space-y-4">

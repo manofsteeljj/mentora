@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import * as XLSX from 'xlsx'
 import { toast } from 'sonner'
+import { FilterBar, useListFilters, GENDER_LABELS, normalizeGender } from './ui/listFilters'
 
 function getToken() {
   return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || ''
@@ -25,9 +26,6 @@ function getToken() {
 export default function AdminStudents() {
   const [students, setStudents] = useState([])
   const [loading, setLoading] = useState(true)
-  const [searchQuery, setSearchQuery] = useState('')
-  const [selectedDepartment, setSelectedDepartment] = useState('All Departments')
-  const [selectedStatus, setSelectedStatus] = useState('All')
   const [expandedStudent, setExpandedStudent] = useState(null)
 
   useEffect(() => {
@@ -64,32 +62,29 @@ export default function AdminStudents() {
     [students]
   )
 
-  const filteredStudents = useMemo(
-    () =>
-      students.filter((student) => {
-        const matchesSearch =
-          searchQuery === '' ||
-          String(student.name || '')
-            .toLowerCase()
-            .includes(searchQuery.toLowerCase()) ||
-          String(student.studentId || '')
-            .toLowerCase()
-            .includes(searchQuery.toLowerCase()) ||
-          String(student.email || '')
-            .toLowerCase()
-            .includes(searchQuery.toLowerCase()) ||
-          String(student.course || '')
-            .toLowerCase()
-            .includes(searchQuery.toLowerCase())
+  // Advanced filtering: search + department, status, course, section, gender.
+  const list = useListFilters(students, {
+    search: (s, q) =>
+      [s.name, s.studentId, s.email, s.course, s.department, s.section].some((f) =>
+        String(f || '').toLowerCase().includes(q)
+      ),
+    filters: [
+      { key: 'department', label: 'Department', allLabel: 'All Departments', value: (s) => s.department },
+      { key: 'status', label: 'Status', allLabel: 'All Status', value: (s) => s.status },
+      { key: 'course', label: 'Course', allLabel: 'All Courses', value: (s) => s.course },
+      { key: 'section', label: 'Section', allLabel: 'All Sections', value: (s) => s.section },
+      {
+        key: 'gender',
+        label: 'Gender',
+        allLabel: 'All Genders',
+        value: (s) => normalizeGender(s.gender),
+        options: ['male', 'female'],
+        labels: GENDER_LABELS,
+      },
+    ],
+  })
 
-        const matchesDepartment =
-          selectedDepartment === 'All Departments' || student.department === selectedDepartment
-        const matchesStatus = selectedStatus === 'All' || student.status === selectedStatus
-
-        return matchesSearch && matchesDepartment && matchesStatus
-      }),
-    [students, searchQuery, selectedDepartment, selectedStatus]
-  )
+  const filteredStudents = list.filtered
 
   const handleExport = () => {
     const exportData = filteredStudents.map((s) => ({
@@ -183,46 +178,19 @@ export default function AdminStudents() {
 
         <Card className="mb-6">
           <CardContent className="pt-6">
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-              <div className="relative md:col-span-2">
-                <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
-                <Input
-                  type="text"
-                  placeholder="Search by name, ID, email, or course..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="pl-10"
-                />
-              </div>
-
-              <div className="relative">
-                <Filter className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
-                <select
-                  value={selectedDepartment}
-                  onChange={(e) => setSelectedDepartment(e.target.value)}
-                  className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500"
-                >
-                  {departments.map((dept) => (
-                    <option key={dept} value={dept}>
-                      {dept}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="relative">
-                <Filter className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
-                <select
-                  value={selectedStatus}
-                  onChange={(e) => setSelectedStatus(e.target.value)}
-                  className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500"
-                >
-                  <option value="All">All Status</option>
-                  <option value="Active">Active</option>
-                  <option value="Inactive">Inactive</option>
-                </select>
-              </div>
-            </div>
+            <FilterBar
+              query={list.query}
+              onQueryChange={list.setQuery}
+              searchPlaceholder="Search by name, ID, email, or course..."
+              filters={list.barFilters}
+              values={list.values}
+              onValueChange={list.setValue}
+              onReset={list.reset}
+              activeCount={list.activeCount}
+              resultCount={filteredStudents.length}
+              totalCount={students.length}
+              className=""
+            />
           </CardContent>
         </Card>
 
