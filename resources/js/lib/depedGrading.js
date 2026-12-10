@@ -176,11 +176,14 @@ export function computeStudentGrade(assessments, getScore, weights = getWeights(
 
 /**
  * Final grade across all three terms (SUMMARY OF GRADES sheet):
- * ROUND(AVERAGE(T1, T2, T3), 0) — only once every term grade exists.
+ * ROUND(AVERAGE(T1, T2, T3), 0) — the sheet leaves it blank until every
+ * term grade exists, so this returns null while any term is missing.
  */
 export function computeFinalGrade(termGrades) {
-  const grades = termGrades.filter((g) => g !== null && g !== undefined && !Number.isNaN(Number(g)))
-  if (grades.length === 0) return null
-  const sum = grades.reduce((acc, g) => acc + Number(g), 0)
+  const grades = termGrades.map((g) =>
+    g === null || g === undefined || Number.isNaN(Number(g)) ? null : Number(g)
+  )
+  if (grades.some((g) => g === null)) return null
+  const sum = grades.reduce((acc, g) => acc + g, 0)
   return Math.round(sum / grades.length)
 }
