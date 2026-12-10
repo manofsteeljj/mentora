@@ -20,6 +20,8 @@ use App\Http\Controllers\LessonPlanCommentController;
 use App\Http\Controllers\AdminLessonPlanController;
 use App\Http\Controllers\DocumentController;
 use App\Http\Controllers\OnlyofficeInsertPluginController;
+use App\Http\Controllers\UserSettingsController;
+use App\Http\Controllers\SchoolController;
 
 Route::middleware(['auth'])->group(function () {
     Route::resource('courses', CourseController::class);
@@ -32,6 +34,8 @@ Route::middleware(['auth'])->group(function () {
 Route::get('/', function () {
     return view('welcome');
 });
+
+Route::get('/api/schools', [SchoolController::class, 'index'])->name('api.schools.index');
 
 Route::view('/support', 'support')->name('support');
 Route::view('/terms', 'terms')->name('terms');
@@ -80,6 +84,9 @@ Route::middleware('auth')->group(function () {
             ->header('Cache-Control', 'no-store, private');
     })->name('api.csrf-token');
 
+    Route::get('/api/settings', [UserSettingsController::class, 'show'])->name('api.settings.show');
+    Route::patch('/api/settings', [UserSettingsController::class, 'update'])->name('api.settings.update');
+
     Route::get('/profile', [ProfileController::class, 'edit'])->name('profile.edit');
     Route::patch('/profile', [ProfileController::class, 'update'])->name('profile.update');
     Route::delete('/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');
@@ -90,6 +97,7 @@ Route::middleware('auth')->group(function () {
     Route::get('/api/chat/conversations', [ChatController::class, 'conversations'])->name('chat.conversations');
     Route::get('/api/chat/history/{conversationId?}', [ChatController::class, 'history'])->name('chat.history');
     Route::delete('/api/chat/conversations/{conversationId}', [ChatController::class, 'deleteConversation'])->name('chat.deleteConversation');
+    Route::delete('/api/chat/conversations', [ChatController::class, 'deleteAllConversations'])->name('chat.deleteAllConversations');
 
     // Materials API
     Route::get('/api/materials', [MaterialController::class, 'apiIndex'])->name('api.materials.index');
@@ -142,6 +150,7 @@ Route::middleware('auth')->group(function () {
 
         $course = \App\Models\Course::create([
             'user_id'       => $request->user()->id,
+            'school_id'     => $request->user()->school_id,
             'course_code'   => $data['course_code'],
             'course_name'   => $data['course_name'],
             'description'   => $data['description'] ?? null,
@@ -180,6 +189,14 @@ Route::middleware('auth')->group(function () {
             'name' => $user->name,
             'email' => $user->email,
             'role' => $user->role,
+            'school_id' => $user->school_id,
+            'school' => $user->school?->only(['id', 'code', 'name']),
+            'region' => $user->settings['region'] ?? '',
+            'division' => $user->settings['division'] ?? '',
+            'school_name' => $user->settings['school_name'] ?? $user->school?->name,
+            'school_id_setting' => $user->settings['school_id'] ?? '',
+            'schoolName' => $user->settings['school_name'] ?? $user->school?->name,
+            'schoolId' => $user->settings['school_id'] ?? '',
             'avatar' => $user->avatar,
             'google_connected' => !empty($user->google_id),
             'email_verified_at' => $user->email_verified_at,
@@ -243,6 +260,13 @@ Route::middleware('auth')->group(function () {
     Route::post('/api/admin/lesson-plans/{id}/request-revision',   [AdminLessonPlanController::class, 'requestRevision']) ->name('api.admin.lesson-plans.request-revision');
 
     // ONLYOFFICE Document API
+    Route::get('/api/documents/personal', [DocumentController::class, 'personalIndex'])->name('api.documents.personal.index');
+    Route::post('/api/documents/personal/upload', [DocumentController::class, 'personalUpload'])->name('api.documents.personal.upload');
+    Route::post('/api/documents/personal/template', [DocumentController::class, 'personalTemplate'])->name('api.documents.personal.template');
+    Route::get('/api/documents/personal/{id}/editor', [DocumentController::class, 'personalEditor'])->name('api.documents.personal.editor');
+    Route::get('/api/documents/personal/{id}/download', [DocumentController::class, 'personalDownload'])->name('api.documents.personal.download');
+    Route::patch('/api/documents/personal/{id}', [DocumentController::class, 'personalRename'])->name('api.documents.personal.rename');
+    Route::delete('/api/documents/personal/{id}', [DocumentController::class, 'personalDelete'])->name('api.documents.personal.delete');
     Route::post('/api/documents/{type}/upload',             [DocumentController::class, 'upload']) ->name('api.documents.upload');
     Route::post('/api/documents/attendance-sf2/generate',   [DocumentController::class, 'generateSf2']) ->name('api.documents.attendance-sf2.generate');
     Route::post('/api/documents/class-record-sf1/generate', [DocumentController::class, 'generateSf1']) ->name('api.documents.class-record-sf1.generate');
@@ -270,6 +294,9 @@ Route::post('/api/documents/onlyoffice/callback', [DocumentController::class, 'c
     ->name('api.documents.callback');
 
 // ONLYOFFICE content download — accessed by ONLYOFFICE server using short-lived JWT query token
+Route::get('/api/documents/personal/{id}/content', [DocumentController::class, 'personalContent'])
+    ->name('api.documents.personal.content');
+
 Route::get('/api/documents/{type}/{id}/content', [DocumentController::class, 'content'])
     ->name('api.documents.content');
 

@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { Label } from './ui/label'
+import PasswordInput from './PasswordInput'
 import logoImage from '../../logo/MENTORA LOGO.png'
 import { motion } from 'framer-motion'
 import { Mail, Lock, User, ArrowRight, BookOpen, Brain, Users, Shield } from 'lucide-react'
@@ -10,9 +11,24 @@ export default function LoginCard() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [role, setRole] = useState('faculty')
+  const [schools, setSchools] = useState([])
+  const [schoolId, setSchoolId] = useState('')
   const [loading, setLoading] = useState(false)
   const [errors, setErrors] = useState({})
   const [status, setStatus] = useState('')
+
+  useEffect(() => {
+    fetch('/api/schools', { headers: { Accept: 'application/json' }, cache: 'no-store' })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Unable to load schools.')
+        return response.json()
+      })
+      .then((data) => {
+        setSchools(data)
+        if (data[0]) setSchoolId(String(data[0].id))
+      })
+      .catch((error) => setStatus(error.message))
+  }, [])
 
   async function handleSubmit(e) {
     e.preventDefault()
@@ -21,23 +37,27 @@ export default function LoginCard() {
     setStatus('')
 
     try {
-      const loginPage = await fetch('/login', {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: { Accept: 'text/html' },
-      })
-
-      if (!loginPage.ok) {
-        throw new Error('Unable to refresh login security token.')
-      }
-
-      const loginHtml = await loginPage.text()
-      const loginDocument = new DOMParser().parseFromString(loginHtml, 'text/html')
-      const csrf = loginDocument.querySelector('meta[name="csrf-token"]')?.getAttribute('content')
+      let csrf = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content')
 
       if (!csrf) {
-        throw new Error('Login security token was not found.')
+        const loginPage = await fetch('/login', {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { Accept: 'text/html' },
+        })
+
+        if (!loginPage.ok) {
+          throw new Error('Unable to refresh login security token.')
+        }
+
+        const loginHtml = await loginPage.text()
+        const loginDocument = new DOMParser().parseFromString(loginHtml, 'text/html')
+        csrf = loginDocument.querySelector('meta[name="csrf-token"]')?.getAttribute('content')
+
+        if (!csrf) {
+          throw new Error('Login security token was not found.')
+        }
       }
 
       document.querySelector('meta[name="csrf-token"]')?.setAttribute('content', csrf)
@@ -47,17 +67,27 @@ export default function LoginCard() {
       formData.append('email', email)
       formData.append('password', password)
       formData.append('role', role)
+      formData.append('school_id', schoolId)
 
-      const resp = await fetch('/login', {
-        method: 'POST',
-        headers: {
-          'X-CSRF-TOKEN': csrf,
-          'Accept': 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
-        },
-        body: formData.toString(),
-        credentials: 'same-origin'
-      })
+      let resp
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          resp = await fetch('/login', {
+            method: 'POST',
+            headers: {
+              'X-CSRF-TOKEN': csrf,
+              'Accept': 'application/json',
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+            },
+            body: formData.toString(),
+            credentials: 'same-origin'
+          })
+          break
+        } catch (error) {
+          if (attempt === 1 || !(error instanceof TypeError)) throw error
+          await new Promise((resolve) => setTimeout(resolve, 750))
+        }
+      }
 
       if (resp.redirected) {
         window.location.href = resp.url
@@ -265,6 +295,25 @@ export default function LoginCard() {
               </div>
             </div>
 
+            <div className="space-y-2">
+              <Label htmlFor="school_id" className="text-sm font-medium text-gray-700">
+                School
+              </Label>
+              <select
+                id="school_id"
+                value={schoolId}
+                onChange={(e) => setSchoolId(e.target.value)}
+                required
+                className="h-12 w-full rounded-md border border-gray-300 bg-white px-3 text-sm focus:border-green-600 focus:ring-green-600"
+              >
+                <option value="" disabled>Select your school</option>
+                {schools.map((school) => (
+                  <option key={school.id} value={school.id}>{school.name}</option>
+                ))}
+              </select>
+              {errors.school_id && <p className="mt-1 text-xs text-red-600">{errors.school_id[0]}</p>}
+            </div>
+
             {/* Email Input */}
             <div className="space-y-2">
               <Label htmlFor="email" className="text-sm font-medium text-gray-700">
@@ -275,7 +324,7 @@ export default function LoginCard() {
                 <Input
                   id="email"
                   type="email"
-                  placeholder="your.email@lorma.edu"
+                  placeholder="your.email@mentora.tech"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   required
@@ -300,10 +349,10 @@ export default function LoginCard() {
               </div>
               <div className="relative">
                 <Lock className="absolute left-3 top-1/2 transform -translate-y-1/2 w-5 h-5 text-gray-400" />
-                <Input
+                <PasswordInput
                   id="password"
-                  type="password"
                   placeholder="••••••••"
+                  leadingIcon={<Lock className="absolute left-3 top-1/2 transform -translate-y-1/2 w-5 h-5 text-gray-400" />}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required

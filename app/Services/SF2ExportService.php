@@ -101,6 +101,10 @@ class SF2ExportService
      */
     public function generate(Course $course, int $month, int $year, array $config = [], ?string $targetPath = null): string
     {
+        if (!is_file($this->templatePath) || !is_readable($this->templatePath)) {
+            throw new \RuntimeException('The SF2 template is missing or not readable: ' . $this->templatePath);
+        }
+
         $this->course = $course;
         $this->month = $month;
         $this->year = $year;
@@ -114,8 +118,17 @@ class SF2ExportService
         $this->writeSignatureBlock();
 
         $targetPath ??= tempnam(sys_get_temp_dir(), 'sf2_') . '.xls';
+        $targetDirectory = dirname($targetPath);
+        if (!is_dir($targetDirectory) || !is_writable($targetDirectory)) {
+            throw new \RuntimeException('The SF2 output directory is missing or not writable: ' . $targetDirectory);
+        }
+
         $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xls($this->spreadsheet);
         $writer->save($targetPath);
+
+        if (!is_file($targetPath) || filesize($targetPath) === 0) {
+            throw new \RuntimeException('The SF2 workbook was not written: ' . $targetPath);
+        }
 
         return $targetPath;
     }
@@ -158,7 +171,7 @@ class SF2ExportService
      */
     private function buildCalendar(): void
     {
-        $daysInMonth = cal_days_in_month(CAL_GREGORIAN, $this->month, $this->year);
+        $daysInMonth = $this->daysInMonth();
         $firstWeekday = (int) date('N', mktime(0, 0, 0, $this->month, 1, $this->year)); // 1=Mon … 7=Sun
 
         if ($firstWeekday >= 6) {
@@ -177,6 +190,9 @@ class SF2ExportService
             }
             $weekIndex = intdiv($day - $effectiveFirstDay + $leadIn, 7);
             $slot = $weekIndex * 5 + ($weekday - 1);
+            if (!isset(self::DAY_COLUMNS[$slot])) {
+                continue;
+            }
             $this->slotByDay[$day] = $slot;
             $this->schoolDays[] = $day;
         }
@@ -533,7 +549,7 @@ class SF2ExportService
     private function loadAttendance(): array
     {
         $startDate = sprintf('%04d-%02d-01', $this->year, $this->month);
-        $endDate = sprintf('%04d-%02d-%02d', $this->year, $this->month, cal_days_in_month(CAL_GREGORIAN, $this->month, $this->year));
+        $endDate = sprintf('%04d-%02d-%02d', $this->year, $this->month, $this->daysInMonth());
 
         $map = [];
         Attendance::where('course_id', $this->course->id)
@@ -544,6 +560,11 @@ class SF2ExportService
             });
 
         return $map;
+    }
+
+    private function daysInMonth(): int
+    {
+        return (int) (new \DateTimeImmutable(sprintf('%04d-%02d-01', $this->year, $this->month)))->format('t');
     }
 
     /** Write a config value only when it is non-empty (else keep template value). */
