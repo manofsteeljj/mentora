@@ -6,6 +6,7 @@ import { Input } from './ui/input'
 import { Label } from './ui/label'
 import { Textarea } from './ui/textarea'
 import { Plus, FileText, TrendingUp, GraduationCap, BookOpen, Trash2, BarChart3 } from 'lucide-react'
+import { FilterBar, useListFilters, gradeBand, GRADE_BANDS, GENDER_LABELS, normalizeGender } from './ui/listFilters'
 import {
   Select,
   SelectContent,
@@ -123,6 +124,7 @@ export default function GradingSystem() {
       id: String(s.id),
       name: s.name,
       studentId: s.student_number || s.studentId || '',
+      gender: s.gender || '',
     })))
   }, [])
 
@@ -260,6 +262,35 @@ export default function GradingSystem() {
     if (termGrades.length === 0) return null
     return termGrades.reduce((acc, g) => acc + g, 0) / termGrades.length
   }
+
+  // Advanced filtering over the grade sheet rows (search, gender, term grade).
+  const list = useListFilters(students, {
+    search: (s, q) =>
+      [s.name, s.studentId].some((f) => String(f || '').toLowerCase().includes(q)),
+    filters: [
+      {
+        key: 'gender',
+        label: 'Gender',
+        allLabel: 'All Genders',
+        value: (s) => normalizeGender(s.gender),
+        options: ['male', 'female'],
+        labels: GENDER_LABELS,
+      },
+      {
+        key: 'band',
+        label: 'Term Grade',
+        allLabel: 'All Grades',
+        value: (s) => gradeBand(studentResults[s.id]?.termGrade ?? null),
+        options: GRADE_BANDS,
+        labels: {
+          Excellent: 'Excellent (90+)',
+          Good: 'Good (80-89)',
+          Passing: 'Passing (75-79)',
+          'At Risk': 'Below 75',
+        },
+      },
+    ],
+  })
 
   const getNextAssessmentNumber = (type) => {
     const typeAssessments = assessments.filter(
@@ -531,6 +562,19 @@ export default function GradingSystem() {
             </CardDescription>
           </CardHeader>
           <CardContent>
+            <FilterBar
+              query={list.query}
+              onQueryChange={list.setQuery}
+              searchPlaceholder="Search student in grade sheet..."
+              filters={list.barFilters}
+              values={list.values}
+              onValueChange={list.setValue}
+              onReset={list.reset}
+              activeCount={list.activeCount}
+              resultCount={list.filtered.length}
+              totalCount={students.length}
+              className="mb-4"
+            />
             <div className="overflow-x-auto">
               <table className="w-full border-collapse">
                 <thead>
@@ -581,7 +625,7 @@ export default function GradingSystem() {
                   </tr>
                 </thead>
                 <tbody>
-                  {students.map((student, idx) => {
+                  {list.filtered.map((student, idx) => {
                     const result = studentResults[student.id]
                     return (
                       <tr key={student.id} className={`border-b ${idx % 2 === 0 ? 'bg-white' : 'bg-gray-50'}`}>
@@ -700,7 +744,7 @@ export default function GradingSystem() {
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {students.map(student => {
+              {list.filtered.map(student => {
                 const result = studentResults[student.id]
                 return (
                   <Card key={student.id} className="border-2">
