@@ -5,13 +5,12 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use App\Models\Course;
 use App\Models\Student;
-use App\Models\Assessment;
 use App\Models\Submission;
-use App\Models\Grade;
+use App\Models\GradebookAssessment;
+use App\Models\GradebookGrade;
 use App\Models\Material;
 use App\Models\Conversation;
 use App\Models\User;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class DashboardController extends Controller
@@ -52,11 +51,16 @@ class DashboardController extends Controller
         $courseIds = $courses->pluck('id');
 
         // ── Students with grade data ────────────────────────
-        // For each student, compute:
-        //   - total assessments in their course
-        //   - completed submissions
-        //   - average score (percentage across all graded questions)
+        // Grades come from the gradebook (the Grading page) — the same source
+        // of truth the Class Record uses. Each student's standing is the DepEd
+        // E-Class Record computation: per term, each component's percentage
+        // score (WW / PT / ST-TE) is weighted and summed into an Initial
+        // Grade, which is transmuted into a Term Grade. The Final Grade is
+        // the average of all three term grades; until every term exists, the
+        // most recent available term grade is the student's standing.
         $students = [];
+
+        $assessmentCountByCourse = collect();
 
         if ($courseIds->isNotEmpty()) {
             $studentRows = Student::whereIn('course_id', $courseIds)
@@ -64,49 +68,56 @@ class DashboardController extends Controller
                 ->with(['course:id,course_code,course_name,section'])
                 ->get();
 
-            $studentIds = $studentRows->pluck('id');
+            $gbAssessments = GradebookAssessment::whereIn('course_id', $courseIds)
+                ->get(['id', 'course_id', 'type', 'max_score', 'grading_period']);
 
-            $assessmentCountsByCourse = Assessment::whereIn('course_id', $courseIds)
-                ->select('course_id', DB::raw('COUNT(*) as cnt'))
-                ->groupBy('course_id')
-                ->pluck('cnt', 'course_id');
-
-            $submissionCountsByStudent = $studentIds->isNotEmpty()
-                ? Submission::whereIn('student_id', $studentIds)
-                    ->select('student_id', DB::raw('COUNT(*) as cnt'))
-                    ->groupBy('student_id')
-                    ->pluck('cnt', 'student_id')
+            $gbGrades = $gbAssessments->isNotEmpty()
+                ? GradebookGrade::whereIn('assessment_id', $gbAssessments->pluck('id'))
+                    ->get(['assessment_id', 'student_id', 'score'])
                 : collect();
 
-            $gradeAggByStudent = $studentIds->isNotEmpty()
-                ? DB::table('grades')
-                    ->join('submissions', 'grades.submission_id', '=', 'submissions.id')
-                    ->join('questions', 'grades.question_id', '=', 'questions.id')
-                    ->whereIn('submissions.student_id', $studentIds)
-                    ->select(
-                        'submissions.student_id',
-                        DB::raw('SUM(COALESCE(grades.score, 0)) as total_score'),
-                        DB::raw('SUM(COALESCE(questions.points, 0)) as total_points')
-                    )
-                    ->groupBy('submissions.student_id')
-                    ->get()
-                    ->keyBy('student_id')
-                : collect();
+            // Entered scores per student: [student_id][assessment_id] => score
+            $scoresByStudent = [];
+            foreach ($gbGrades as $g) {
+                if ($g->score === null) continue;
+                $scoresByStudent[$g->student_id][$g->assessment_id] = (float) $g->score;
+            }
+
+            // Assessments per course, flat and per grading period.
+            $itemsByCourse = [];
+            $itemsByCoursePeriod = [];
+            foreach ($gbAssessments as $a) {
+                $item = [
+                    'id' => $a->id,
+                    'type' => $a->type,
+                    'max_score' => (float) $a->max_score,
+                ];
+                $itemsByCourse[$a->course_id][] = $item;
+                $itemsByCoursePeriod[$a->course_id][$a->grading_period][] = $item;
+            }
+
+            $assessmentCountByCourse = collect($itemsByCourse)->map(
+                fn (array $items) => count($items)
+            );
 
             foreach ($studentRows as $s) {
-                $courseAssessmentCount = (int) ($assessmentCountsByCourse[$s->course_id] ?? 0);
-                $completedAssessments = (int) ($submissionCountsByStudent[$s->id] ?? 0);
+                $courseItems = $itemsByCourse[$s->course_id] ?? [];
+                $courseItemsByPeriod = $itemsByCoursePeriod[$s->course_id] ?? [];
+                $scores = $scoresByStudent[$s->id] ?? [];
 
-                $agg = $gradeAggByStudent[$s->id] ?? null;
-                $totalScore = (int) ($agg->total_score ?? 0);
-                $totalPoints = (int) ($agg->total_points ?? 0);
+                $averageGrade = $this->computeStanding(
+                    $courseItemsByPeriod,
+                    $scores,
+                    $this->weightsFor($s->course->course_name ?? '')
+                );
 
-                $averageGrade = $totalPoints > 0
-                    ? round(($totalScore / $totalPoints) * 100)
-                    : 0;
+                $completedAssessments = 0;
+                foreach ($courseItems as $item) {
+                    if (array_key_exists($item['id'], $scores)) $completedAssessments++;
+                }
 
                 $status = 'no-data';
-                if ($totalPoints > 0) {
+                if ($averageGrade !== null) {
                     if ($averageGrade >= 90) $status = 'excellent';
                     elseif ($averageGrade >= 75) $status = 'good';
                     else $status = 'at-risk';
@@ -122,7 +133,7 @@ class DashboardController extends Controller
                     'courseName' => $s->course->course_name ?? '',
                     'section' => $s->course->section ?? '',
                     'averageGrade' => $averageGrade,
-                    'totalAssessments' => $courseAssessmentCount,
+                    'totalAssessments' => count($courseItems),
                     'completedAssessments' => $completedAssessments,
                     'status' => $status,
                 ];
@@ -130,7 +141,7 @@ class DashboardController extends Controller
         }
 
         // ── Course summaries ────────────────────────────────
-        $courseSummaries = $courses->map(function ($c) use ($students) {
+        $courseSummaries = $courses->map(function ($c) use ($students, $assessmentCountByCourse) {
             $courseStudents = collect($students)->where('courseId', $c->id);
             $graded = $courseStudents->where('status', '!=', 'no-data');
             $avgGrade = $graded->count() > 0
@@ -150,7 +161,7 @@ class DashboardController extends Controller
                 'trimester'    => $c->trimester ?? '',
                 'googleClassroomId' => $c->google_classroom_id,
                 'studentCount' => $c->students_count,
-                'assessmentCount' => $c->assessments_count,
+                'assessmentCount' => (int) ($assessmentCountByCourse[$c->id] ?? 0),
                 'materialCount' => $c->materials_count,
                 'avgGrade' => $avgGrade,
                 'atRisk' => $atRisk,
@@ -170,7 +181,7 @@ class DashboardController extends Controller
             ? Material::whereIn('course_id', $courseIds)->count()
             : 0;
         $totalAssessments = $courseIds->isNotEmpty()
-            ? Assessment::whereIn('course_id', $courseIds)->count()
+            ? GradebookAssessment::whereIn('course_id', $courseIds)->count()
             : 0;
         $totalConversations = Conversation::where('user_id', $user->id)->count();
 
@@ -307,5 +318,110 @@ class DashboardController extends Controller
             'recentActivity' => $recentActivity,
             'coursesByDepartment' => $coursesByDepartment,
         ]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // DepEd E-Class Record grade computation — the same logic the Grading
+    // page and Class Record use (resources/js/lib/depedGrading.js).
+    // ─────────────────────────────────────────────────────────────────────
+
+    /**
+     * Component → gradebook assessment types, mirroring COMPONENT_DEFS in
+     * depedGrading.js.
+     */
+    private const COMPONENT_TYPES = [
+        'ww' => ['quiz', 'activity'],       // Written / Oral Works
+        'pt' => ['project', 'assignment'],  // Product / Performance Tasks
+        'qa' => ['exam'],                   // Summative Tests & Term Exams
+    ];
+
+    /**
+     * DepEd transmutation table (Initial Grade lower bound → Term Grade),
+     * descending — mirrors the NewTransmu named range in depedGrading.js.
+     */
+    private const TRANSMUTATION = [
+        [99.5, 100], [97.5, 99], [96, 98], [95, 97], [94, 96], [93, 95],
+        [92, 94], [91, 93], [90, 92], [89, 91], [88, 90], [87, 89],
+        [86, 88], [85, 87], [84, 86], [83, 85], [82, 84], [81, 83],
+        [80, 82], [79, 81], [78, 80], [77, 79], [76, 78], [75, 77],
+        [73, 76], [70, 75], [68, 74], [66, 73], [64, 72], [62, 71],
+        [60, 70], [58, 69], [56, 68], [54, 67], [52, 66], [50, 65],
+        [48, 64], [46, 63], [43, 62], [40, 61], [0, 60],
+    ];
+
+    /**
+     * Component weights per subject — mirrors getWeights() in depedGrading.js.
+     */
+    private function weightsFor(string $subject): array
+    {
+        $upper = strtoupper($subject ?? '');
+        if (str_contains($upper, 'EPP') || str_contains($upper, 'TLE') || str_contains($upper, 'PANTAHANAN')) {
+            return ['ww' => 0.20, 'pt' => 0.60, 'qa' => 0.20];
+        }
+        return ['ww' => 0.20, 'pt' => 0.50, 'qa' => 0.30];
+    }
+
+    /** Map an Initial Grade to its transmuted Term Grade. */
+    private function transmute(float $initialGrade): int
+    {
+        foreach (self::TRANSMUTATION as [$lowerBound, $grade]) {
+            if ($initialGrade >= $lowerBound) {
+                return $grade;
+            }
+        }
+        return 60;
+    }
+
+    /**
+     * DepEd running grade for one student across the three terms.
+     *
+     * Per term: each component's percentage score is Σ entered scores ÷
+     * Σ highest possible scores × 100 over ALL of that component's
+     * assessments, weighted into WS; the Initial Grade is Σ WS and the
+     * Term Grade is its transmutation — mirroring computeStudentGrade().
+     *
+     * Returns the Final Grade (average of all three term grades) when every
+     * term exists, otherwise the most recent available term grade, or null
+     * when no scores have been entered at all.
+     *
+     * @param array $assessmentsByPeriod [period][index] => ['id','type','max_score']
+     * @param array $scores              [assessment_id] => score
+     * @param array $weights             ['ww','pt','qa'] weights (0-1)
+     */
+    private function computeStanding(array $assessmentsByPeriod, array $scores, array $weights): ?int
+    {
+        $termGrades = [];
+        foreach (['1st', '2nd', '3rd'] as $period) {
+            $periodAssessments = $assessmentsByPeriod[$period] ?? [];
+            if (count($periodAssessments) === 0) {
+                $termGrades[$period] = null;
+                continue;
+            }
+
+            $initialGrade = null;
+            foreach (self::COMPONENT_TYPES as $key => $types) {
+                $raw = 0.0;
+                $hps = 0.0;
+                $entered = 0;
+                foreach ($periodAssessments as $a) {
+                    if (! in_array($a['type'], $types, true)) continue;
+                    $hps += $a['max_score'];
+                    if (array_key_exists($a['id'], $scores)) {
+                        $raw += $scores[$a['id']];
+                        $entered++;
+                    }
+                }
+                if ($entered === 0 || $hps <= 0) continue;
+                $ps = round($raw / $hps * 100, 2);
+                $initialGrade = ($initialGrade ?? 0) + round($ps * $weights[$key], 2);
+            }
+
+            $termGrades[$period] = $initialGrade === null ? null : $this->transmute($initialGrade);
+        }
+
+        $present = array_values(array_filter($termGrades, fn ($g) => $g !== null));
+        if (count($present) === 0) return null;
+        if (count($present) === 3) return (int) round(array_sum($present) / 3);
+        return (int) end($present);
     }
 }
