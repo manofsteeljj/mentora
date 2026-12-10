@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
 import { Input } from './ui/input'
 import { Label } from './ui/label'
 import { Textarea } from './ui/textarea'
-import { Plus, FileText, Calculator, TrendingUp, GraduationCap, BookOpen, Trash2, BarChart3 } from 'lucide-react'
+import { Plus, FileText, TrendingUp, GraduationCap, BookOpen, Trash2, BarChart3 } from 'lucide-react'
 import {
   Select,
   SelectContent,
@@ -21,6 +21,43 @@ import {
   DialogTitle,
 } from './ui/dialog'
 import { formatCourseLabel } from '../lib/courseDisplay'
+import {
+  COMPONENT_DEFS,
+  computeStudentGrade,
+  componentOf,
+  getWeights,
+} from '../lib/depedGrading'
+
+// DepEd component presentation
+const COMPONENT_COLORS = {
+  ww: { header: 'bg-blue-100 text-blue-900', badge: 'bg-blue-600' },
+  pt: { header: 'bg-purple-100 text-purple-900', badge: 'bg-purple-600' },
+  qa: { header: 'bg-orange-100 text-orange-900', badge: 'bg-orange-600' },
+}
+
+const TYPE_COLORS = {
+  quiz: 'bg-blue-100 text-blue-800',
+  activity: 'bg-green-100 text-green-800',
+  exam: 'bg-red-100 text-red-800',
+  project: 'bg-purple-100 text-purple-800',
+  assignment: 'bg-yellow-100 text-yellow-800',
+}
+
+const DESCRIPTOR_BADGES = {
+  Advancing: 'bg-green-600',
+  Benchmarking: 'bg-blue-600',
+  Connecting: 'bg-yellow-600',
+  Developing: 'bg-orange-600',
+  Emerging: 'bg-red-600',
+}
+
+const TYPE_COMPONENT_HINT = {
+  quiz: 'Written / Oral Works',
+  activity: 'Written / Oral Works',
+  project: 'Product / Performance Tasks',
+  assignment: 'Product / Performance Tasks',
+  exam: 'Summative Tests & Term Exams',
+}
 
 export default function GradingSystem() {
   const [courses, setCourses] = useState([])
@@ -41,13 +78,18 @@ export default function GradingSystem() {
     name: '',
     description: '',
     type: 'quiz',
-    maxScore: 100,
-    weight: 10,
+    maxScore: 10,
   })
 
   const selectedCourseInfo = useMemo(
     () => courses.find(c => String(c.id) === String(selectedCourse)),
     [courses, selectedCourse]
+  )
+
+  // DepEd component weights for the selected subject (E-Class Record Helper sheet)
+  const weights = useMemo(
+    () => getWeights(selectedCourseInfo?.course_name || selectedCourseInfo?.name || ''),
+    [selectedCourseInfo]
   )
 
   function getToken() {
@@ -99,7 +141,6 @@ export default function GradingSystem() {
       description: a.description,
       type: a.type,
       maxScore: Number(a.max_score ?? a.maxScore ?? 0),
-      weight: Number(a.weight ?? 0),
       gradingPeriod: a.grading_period || a.gradingPeriod || gradingPeriod,
     })))
   }, [])
@@ -169,6 +210,15 @@ export default function GradingSystem() {
     return assessments.filter(a => a.gradingPeriod === selectedGradingPeriod)
   }
 
+  // Group the period's assessments into the DepEd components (WW / PT / ST-TE)
+  const componentGroups = useMemo(() => {
+    const periodAssessments = getFilteredAssessments()
+    return COMPONENT_DEFS.map(def => ({
+      ...def,
+      items: periodAssessments.filter(a => def.types.includes(a.type)),
+    }))
+  }, [assessments, selectedGradingPeriod])
+
   const getGrade = (studentId, assessmentId) => {
     const grade = grades.find(g => g.studentId === studentId && g.assessmentId === assessmentId)
     return grade?.score
@@ -188,33 +238,27 @@ export default function GradingSystem() {
     })
   }
 
-  const calculateFinalGrade = (studentId) => {
-    const periodAssessments = getFilteredAssessments()
-    const totalWeight = periodAssessments.reduce((acc, a) => acc + a.weight, 0)
-    if (totalWeight === 0) return 0
+  // ─── Running DepEd E-Class Record computation (recomputed on every keystroke) ───
+  const periodAssessments = getFilteredAssessments()
 
-    let totalWeightedScore = 0
-    periodAssessments.forEach(assessment => {
-      const grade = getGrade(studentId, assessment.id)
-      if (typeof grade === 'number') {
-        const percentage = (grade / assessment.maxScore) * 100
-        // Normalize each assessment's contribution so total always = 100%
-        totalWeightedScore += percentage * (assessment.weight / totalWeight)
-      }
-    })
-
-    return totalWeightedScore
-  }
-
-  const getTypeColor = (type) => {
-    switch (type) {
-      case 'quiz': return 'bg-blue-100 text-blue-800'
-      case 'activity': return 'bg-green-100 text-green-800'
-      case 'exam': return 'bg-red-100 text-red-800'
-      case 'project': return 'bg-purple-100 text-purple-800'
-      case 'assignment': return 'bg-yellow-100 text-yellow-800'
-      default: return 'bg-gray-100 text-gray-800'
+  const studentResults = useMemo(() => {
+    const map = {}
+    for (const student of students) {
+      map[student.id] = computeStudentGrade(
+        periodAssessments,
+        (assessmentId) => getGrade(student.id, assessmentId),
+        weights
+      )
     }
+    return map
+  }, [students, grades, periodAssessments, weights])
+
+  const getClassAverageTermGrade = () => {
+    const termGrades = students
+      .map(s => studentResults[s.id]?.termGrade)
+      .filter(g => g !== null && g !== undefined)
+    if (termGrades.length === 0) return null
+    return termGrades.reduce((acc, g) => acc + g, 0) / termGrades.length
   }
 
   const getNextAssessmentNumber = (type) => {
@@ -224,15 +268,14 @@ export default function GradingSystem() {
     return typeAssessments.length + 1
   }
 
-  const getClassAverage = () => {
-    if (students.length === 0) return 0
-    const averages = students.map(s => calculateFinalGrade(s.id))
-    return averages.reduce((acc, avg) => acc + avg, 0) / students.length || 0
-  }
-
   const handleCreateAssessment = async () => {
     if (!selectedCourse) return
     if (!newAssessment.name.trim()) return
+
+    // The DepEd computation derives weights from the assessment's component,
+    // so the stored weight mirrors that component's weight percentage.
+    const componentKey = componentOf(newAssessment.type)
+    const componentWeight = Math.round((weights[componentKey] ?? 0) * 100)
 
     await fetch('/api/gradebook/assessments', {
       method: 'POST',
@@ -249,11 +292,11 @@ export default function GradingSystem() {
         description: newAssessment.description || null,
         type: newAssessment.type,
         max_score: Number(newAssessment.maxScore) || 1,
-        weight: Number(newAssessment.weight) || 0,
+        weight: componentWeight,
       }),
     })
 
-    setNewAssessment({ name: '', description: '', type: 'quiz', maxScore: 100, weight: 10 })
+    setNewAssessment({ name: '', description: '', type: 'quiz', maxScore: 10 })
     setShowCreateAssessment(false)
     await fetchAssessments(selectedCourse, selectedGradingPeriod).catch(() => {})
   }
@@ -271,12 +314,24 @@ export default function GradingSystem() {
     await fetchGrades(selectedCourse, selectedGradingPeriod).catch(() => {})
   }
 
+  const descriptorBadge = (descriptor) => (
+    <Badge className={DESCRIPTOR_BADGES[descriptor] || 'bg-gray-500'}>
+      {descriptor}
+    </Badge>
+  )
+
+  const classAverage = getClassAverageTermGrade()
+
   return (
     <div className="flex-1 overflow-auto bg-gray-50 relative">
       <div className="p-6 max-w-[1800px] mx-auto">
         <div className="mb-6">
           <h1 className="text-3xl font-semibold text-gray-900 mb-2">Grading System</h1>
-          <p className="text-gray-600">Manage student grades and assessments</p>
+          <p className="text-gray-600">
+            DepEd E-Class Record computation — Written Works, Performance Tasks and Summative
+            Tests are combined into an Initial Grade, then transmuted to the Term Grade. Grades
+            recalculate live as scores are entered.
+          </p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
@@ -344,7 +399,7 @@ export default function GradingSystem() {
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold text-green-600">{getFilteredAssessments().length}</div>
+              <div className="text-2xl font-bold text-green-600">{periodAssessments.length}</div>
             </CardContent>
           </Card>
 
@@ -352,24 +407,28 @@ export default function GradingSystem() {
             <CardHeader className="pb-2">
               <CardTitle className="text-sm font-medium flex items-center gap-2">
                 <TrendingUp className="w-4 h-4 text-purple-600" />
-                Class Average
+                Class Average (Term Grade)
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold text-purple-600">{getClassAverage().toFixed(1)}%</div>
+              <div className="text-2xl font-bold text-purple-600">
+                {classAverage === null ? '—' : classAverage.toFixed(1)}
+              </div>
             </CardContent>
           </Card>
 
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-sm font-medium flex items-center gap-2">
-                <Calculator className="w-4 h-4 text-orange-600" />
-                Total Weight
+                <BookOpen className="w-4 h-4 text-orange-600" />
+                Component Weights
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold text-orange-600">
-                {getFilteredAssessments().reduce((acc, a) => acc + a.weight, 0)}%
+              <div className="text-sm font-semibold text-orange-600 leading-5">
+                <div>WW {Math.round(weights.ww * 100)}%</div>
+                <div>PT {Math.round(weights.pt * 100)}%</div>
+                <div>ST/TE {Math.round(weights.qa * 100)}%</div>
               </div>
             </CardContent>
           </Card>
@@ -386,7 +445,7 @@ export default function GradingSystem() {
               <DialogHeader>
                 <DialogTitle>Create New Assessment</DialogTitle>
                 <DialogDescription>
-                    Add a new quiz, activity, exam, or project for {selectedGradingPeriod} grading period{selectedCourseInfo?.course_name ? ` (${selectedCourseInfo.course_name})` : ''}
+                    Add a quiz, activity, exam, or project for the {selectedGradingPeriod} trimester{selectedCourseInfo?.course_name ? ` (${selectedCourseInfo.course_name})` : ''}
                 </DialogDescription>
               </DialogHeader>
 
@@ -396,23 +455,29 @@ export default function GradingSystem() {
                   <Select
                     value={newAssessment.type}
                     onValueChange={(value) => {
-                      setNewAssessment(prev => ({ ...prev, type: value }))
-                      const number = getNextAssessmentNumber(value)
-                      const typeName = value.charAt(0).toUpperCase() + value.slice(1)
-                      setNewAssessment(prev => ({ ...prev, name: `${typeName} ${number}` }))
+                      setNewAssessment(prev => {
+                        const number = assessments.filter(
+                          a => a.type === value && a.gradingPeriod === selectedGradingPeriod
+                        ).length + 1
+                        const typeName = value.charAt(0).toUpperCase() + value.slice(1)
+                        return { ...prev, type: value, name: `${typeName} ${number}` }
+                      })
                     }}
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="quiz">Quiz</SelectItem>
-                      <SelectItem value="activity">Activity</SelectItem>
-                      <SelectItem value="exam">Exam</SelectItem>
-                      <SelectItem value="project">Project</SelectItem>
-                      <SelectItem value="assignment">Assignment</SelectItem>
+                      <SelectItem value="quiz">Quiz — Written / Oral Works</SelectItem>
+                      <SelectItem value="activity">Activity — Written / Oral Works</SelectItem>
+                      <SelectItem value="project">Project — Performance Task</SelectItem>
+                      <SelectItem value="assignment">Assignment — Performance Task</SelectItem>
+                      <SelectItem value="exam">Exam — Summative Test / Term Exam</SelectItem>
                     </SelectContent>
                   </Select>
+                  <p className="text-xs text-gray-500">
+                    Counts toward: {TYPE_COMPONENT_HINT[newAssessment.type]}
+                  </p>
                 </div>
 
                 <div className="space-y-2">
@@ -434,27 +499,14 @@ export default function GradingSystem() {
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
-                  <div className="space-y-2">
-                    <Label>Maximum Score</Label>
-                    <Input
-                      type="number"
-                      value={newAssessment.maxScore}
-                      onChange={(e) => setNewAssessment(prev => ({ ...prev, maxScore: Number(e.target.value) }))}
-                      min="1"
-                    />
-                  </div>
-
-                  <div className="space-y-2">
-                    <Label>Weight (%)</Label>
-                    <Input
-                      type="number"
-                      value={newAssessment.weight}
-                      onChange={(e) => setNewAssessment(prev => ({ ...prev, weight: Number(e.target.value) }))}
-                      min="0"
-                      max="100"
-                    />
-                  </div>
+                <div className="space-y-2">
+                  <Label>Highest Possible Score (HPS)</Label>
+                  <Input
+                    type="number"
+                    value={newAssessment.maxScore}
+                    onChange={(e) => setNewAssessment(prev => ({ ...prev, maxScore: Number(e.target.value) }))}
+                    min="1"
+                  />
                 </div>
 
                 <Button onClick={handleCreateAssessment} className="w-full bg-green-700 hover:bg-green-800">
@@ -470,111 +522,164 @@ export default function GradingSystem() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <BookOpen className="w-5 h-5" />
-              Grade Sheet - {selectedGradingPeriod} Grading Period
+              Grade Sheet — {selectedGradingPeriod} Trimester (E-Class Record)
             </CardTitle>
             <CardDescription>
-              Enter student scores for each assessment. Final grades are automatically calculated based on weighted scores.
+              Scores roll up per component into Total → Percentage Score (PS) → Weighted Score (WS).
+              The Initial Grade is the sum of weighted scores; the Term Grade is its DepEd
+              transmutation. Every value recalculates as you type.
             </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="overflow-x-auto">
               <table className="w-full border-collapse">
                 <thead>
-                  <tr className="border-b-2 border-gray-300">
-                    <th className="text-left p-3 bg-gray-50 sticky left-0 z-10 min-w-[200px]">Student Name</th>
-                    <th className="text-left p-3 bg-gray-50 min-w-[120px]">Student ID</th>
-                    {getFilteredAssessments().map(assessment => (
-                      <th key={assessment.id} className="p-3 bg-gray-50 min-w-[140px]">
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-sm font-medium">{assessment.name}</span>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-6 w-6 p-0 hover:bg-red-100"
-                              onClick={() => handleDeleteAssessment(assessment.id)}
-                            >
-                              <Trash2 className="w-3 h-3 text-red-600" />
-                            </Button>
-                          </div>
-                          <Badge className={`${getTypeColor(assessment.type)} text-xs`}>{assessment.type}</Badge>
-                          {assessment.description ? (
-                            <div className="text-xs text-gray-600">{assessment.description}</div>
-                          ) : null}
-                          <div className="text-xs text-gray-500">/{assessment.maxScore} ({assessment.weight}%)</div>
-                        </div>
+                  <tr className="border-b border-gray-300">
+                    <th rowSpan={2} className="text-left p-3 bg-gray-50 sticky left-0 z-20 min-w-[200px] border border-gray-200">Student Name</th>
+                    <th rowSpan={2} className="text-left p-3 bg-gray-50 min-w-[110px] border border-gray-200">Student ID</th>
+                    {componentGroups.map(group => (
+                      <th
+                        key={group.key}
+                        colSpan={group.items.length + 3}
+                        className={`p-2 text-center text-xs border border-gray-200 ${COMPONENT_COLORS[group.key].header}`}
+                      >
+                        {group.label} ({Math.round(weights[group.key] * 100)}%)
                       </th>
                     ))}
-                    <th className="p-3 bg-green-100 min-w-[120px] sticky right-0 z-10">
-                      <div className="text-sm font-medium text-green-900">Final Grade</div>
-                      <div className="text-xs text-green-700">Weighted</div>
+                    <th rowSpan={2} className="p-3 bg-green-100 min-w-[110px] sticky right-0 z-20 border border-gray-200">
+                      <div className="text-sm font-medium text-green-900">Term Grade</div>
+                      <div className="text-xs text-green-700">Transmuted</div>
                     </th>
+                  </tr>
+                  <tr className="border-b-2 border-gray-300">
+                    {componentGroups.map(group => (
+                      <Fragment key={group.key}>
+                        {group.items.map(assessment => (
+                          <th key={assessment.id} className="p-2 bg-gray-50 min-w-[110px] border border-gray-200">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-sm font-medium">{assessment.name}</span>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-6 w-6 p-0 hover:bg-red-100"
+                                  onClick={() => handleDeleteAssessment(assessment.id)}
+                                >
+                                  <Trash2 className="w-3 h-3 text-red-600" />
+                                </Button>
+                              </div>
+                              <Badge className={`${TYPE_COLORS[assessment.type]} text-xs`}>{assessment.type}</Badge>
+                              <div className="text-xs text-gray-500">HPS: {assessment.maxScore}</div>
+                            </div>
+                          </th>
+                        ))}
+                        <th className="p-2 bg-gray-100 min-w-[70px] border border-gray-200 text-xs">Total</th>
+                        <th className="p-2 bg-gray-100 min-w-[70px] border border-gray-200 text-xs">PS</th>
+                        <th className="p-2 bg-gray-100 min-w-[70px] border border-gray-200 text-xs">WS</th>
+                      </Fragment>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {students.map((student, idx) => (
-                    <tr key={student.id} className={`border-b ${idx % 2 === 0 ? 'bg-white' : 'bg-gray-50'}`}>
-                      <td className="p-3 font-medium sticky left-0 bg-inherit z-10">{student.name}</td>
-                      <td className="p-3 text-sm text-gray-600">{student.studentId}</td>
-                      {getFilteredAssessments().map(assessment => (
-                        <td key={assessment.id} className="p-3">
-                          <Input
-                            type="number"
-                            min="0"
-                            max={assessment.maxScore}
-                            value={getGrade(student.id, assessment.id) ?? ''}
-                            onChange={(e) => {
-                              const raw = e.target.value
-                              if (raw === '') {
-                                updateGrade(student.id, assessment.id, null)
-                                return
-                              }
-                              const score = Number(raw)
-                              if (!Number.isNaN(score) && score <= assessment.maxScore) {
-                                updateGrade(student.id, assessment.id, score)
-                              }
-                            }}
-                            onBlur={() => {
-                              const score = getGrade(student.id, assessment.id)
-                              upsertGrades([{ studentId: student.id, assessmentId: assessment.id, score }]).catch(() => {})
-                            }}
-                            className="w-20 text-center"
-                            placeholder="0"
-                          />
+                  {students.map((student, idx) => {
+                    const result = studentResults[student.id]
+                    return (
+                      <tr key={student.id} className={`border-b ${idx % 2 === 0 ? 'bg-white' : 'bg-gray-50'}`}>
+                        <td className="p-3 font-medium sticky left-0 bg-inherit z-10">{student.name}</td>
+                        <td className="p-3 text-sm text-gray-600">{student.studentId}</td>
+                        {componentGroups.map(group => {
+                          const comp = result?.components[group.key]
+                          return (
+                            <Fragment key={group.key}>
+                              {group.items.map(assessment => (
+                                <td key={assessment.id} className="p-3 border border-gray-200">
+                                  <Input
+                                    type="number"
+                                    min="0"
+                                    max={assessment.maxScore}
+                                    value={getGrade(student.id, assessment.id) ?? ''}
+                                    onChange={(e) => {
+                                      const raw = e.target.value
+                                      if (raw === '') {
+                                        updateGrade(student.id, assessment.id, null)
+                                        return
+                                      }
+                                      const score = Number(raw)
+                                      if (!Number.isNaN(score) && score <= assessment.maxScore) {
+                                        updateGrade(student.id, assessment.id, score)
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      const score = getGrade(student.id, assessment.id)
+                                      upsertGrades([{ studentId: student.id, assessmentId: assessment.id, score }]).catch(() => {})
+                                    }}
+                                    className="w-16 text-center"
+                                    placeholder="—"
+                                  />
+                                </td>
+                              ))}
+                              <td className="p-2 text-center text-sm border border-gray-200 bg-gray-50">
+                                {comp?.ps == null ? '—' : `${comp.raw}/${comp.hps}`}
+                              </td>
+                              <td className="p-2 text-center text-sm font-medium border border-gray-200 bg-gray-50">
+                                {comp?.ps ?? '—'}
+                              </td>
+                              <td className="p-2 text-center text-sm font-semibold border border-gray-200 bg-gray-50">
+                                {comp?.ws ?? '—'}
+                              </td>
+                            </Fragment>
+                          )
+                        })}
+                        <td className="p-3 sticky right-0 bg-green-100 z-10 border border-gray-200">
+                          <div className="text-center space-y-1">
+                            {result?.termGrade == null ? (
+                              <span className="text-gray-400">—</span>
+                            ) : (
+                              <>
+                                <div className="text-lg font-bold text-green-900">{result.termGrade}</div>
+                                {descriptorBadge(result.descriptor)}
+                                <div className="text-[10px] text-green-700">IG: {result.initialGrade}</div>
+                              </>
+                            )}
+                          </div>
                         </td>
-                      ))}
-                      <td className="p-3 sticky right-0 bg-green-100 z-10">
-                        <div className="text-center">
-                          <div className="text-lg font-bold text-green-900">{calculateFinalGrade(student.id).toFixed(2)}%</div>
-                          <Badge className={
-                            calculateFinalGrade(student.id) >= 90 ? 'bg-green-600' :
-                              calculateFinalGrade(student.id) >= 80 ? 'bg-blue-600' :
-                                calculateFinalGrade(student.id) >= 75 ? 'bg-yellow-600' :
-                                  'bg-red-600'
-                          }>
-                            {calculateFinalGrade(student.id) >= 90 ? 'Excellent' :
-                              calculateFinalGrade(student.id) >= 80 ? 'Good' :
-                                calculateFinalGrade(student.id) >= 75 ? 'Fair' :
-                                  'Needs Improvement'}
-                          </Badge>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                      </tr>
+                    )
+                  })}
                 </tbody>
                 <tfoot>
                   <tr className="border-t-2 border-gray-300 bg-gray-100">
                     <td className="p-3 font-bold sticky left-0 bg-gray-100 z-10" colSpan={2}>Class Average</td>
-                    {getFilteredAssessments().map(assessment => {
-                      const scores = students.map(s => getGrade(s.id, assessment.id) ?? 0)
-                      const avg = students.length ? (scores.reduce((acc, score) => acc + score, 0) / students.length) : 0
-                      return (
-                        <td key={assessment.id} className="p-3 text-center font-medium">
-                          {avg.toFixed(1)}/{assessment.maxScore}
-                        </td>
-                      )
-                    })}
-                    <td className="p-3 text-center font-bold text-lg sticky right-0 bg-green-100 z-10">{getClassAverage().toFixed(2)}%</td>
+                    {componentGroups.map(group => (
+                      <Fragment key={group.key}>
+                        {group.items.map(assessment => {
+                          const scores = students
+                            .map(s => getGrade(s.id, assessment.id))
+                            .filter(s => typeof s === 'number')
+                          const avg = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null
+                          return (
+                            <td key={assessment.id} className="p-2 text-center text-sm border border-gray-200">
+                              {avg === null ? '—' : avg.toFixed(1)}
+                            </td>
+                          )
+                        })}
+                        {['ps', 'ws'].map(field => {
+                          const values = students
+                            .map(s => studentResults[s.id]?.components[group.key]?.[field])
+                            .filter(v => v !== null && v !== undefined)
+                          const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : null
+                          return (
+                            <td key={field} className="p-2 text-center text-sm font-medium border border-gray-200">
+                              {avg === null ? '—' : avg.toFixed(2)}
+                            </td>
+                          )
+                        })}
+                        <td className="p-2 border border-gray-200" />
+                      </Fragment>
+                    ))}
+                    <td className="p-3 text-center font-bold text-lg sticky right-0 bg-green-100 z-10">
+                      {classAverage === null ? '—' : classAverage.toFixed(1)}
+                    </td>
                   </tr>
                 </tfoot>
               </table>
@@ -586,13 +691,17 @@ export default function GradingSystem() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <BarChart3 className="w-5 h-5" />
-              Final Grades Summary - {selectedGradingPeriod} Grading Period
+              Term Grades Summary — {selectedGradingPeriod} Trimester
             </CardTitle>
+            <CardDescription>
+              Transmuted Term Grades with the official DepEd descriptors. The Initial Grade
+              (sum of weighted scores) is shown for reference.
+            </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {students.map(student => {
-                const finalGrade = calculateFinalGrade(student.id)
+                const result = studentResults[student.id]
                 return (
                   <Card key={student.id} className="border-2">
                     <CardHeader className="pb-3">
@@ -601,18 +710,15 @@ export default function GradingSystem() {
                     </CardHeader>
                     <CardContent>
                       <div className="text-center space-y-2">
-                        <div className="text-4xl font-bold text-green-700">{finalGrade.toFixed(2)}%</div>
-                        <Badge className={`text-sm ${
-                          finalGrade >= 90 ? 'bg-green-600' :
-                            finalGrade >= 80 ? 'bg-blue-600' :
-                              finalGrade >= 75 ? 'bg-yellow-600' :
-                                'bg-red-600'
-                        }`}>
-                          {finalGrade >= 90 ? 'Excellent' :
-                            finalGrade >= 80 ? 'Good' :
-                              finalGrade >= 75 ? 'Fair' :
-                                'Needs Improvement'}
-                        </Badge>
+                        {result?.termGrade == null ? (
+                          <div className="text-gray-400 text-sm">No scores yet</div>
+                        ) : (
+                          <>
+                            <div className="text-4xl font-bold text-green-700">{result.termGrade}</div>
+                            {descriptorBadge(result.descriptor)}
+                            <div className="text-xs text-gray-500">Initial Grade: {result.initialGrade}</div>
+                          </>
+                        )}
                       </div>
                     </CardContent>
                   </Card>

@@ -18,55 +18,8 @@ import {
 } from 'lucide-react'
 import { Progress } from './ui/progress'
 import { formatCourseLabel } from '../lib/courseDisplay'
+import { transmute, descriptorFor, getWeights } from '../lib/depedGrading'
 import OnlyOfficeEditor from './OnlyOfficeEditor'
-
-// ─── DepEd Transmutation Table (matches the official E-Class Record "NewTransmu" table) ──
-const TRANSMUTATION_TABLE = [
-  [0, 39.99, 60], [40, 42.99, 61], [43, 45.99, 62], [46, 47.99, 63], [48, 49.99, 64],
-  [50, 51.99, 65], [52, 53.99, 66], [54, 55.99, 67], [56, 57.99, 68], [58, 59.99, 69],
-  [60, 61.99, 70], [62, 63.99, 71], [64, 65.99, 72], [66, 67.99, 73], [68, 69.99, 74],
-  [70, 72.99, 75], [73, 74.99, 76], [75, 75.99, 77], [76, 76.99, 78], [77, 77.99, 79],
-  [78, 78.99, 80], [79, 79.99, 81], [80, 80.99, 82], [81, 81.99, 83], [82, 82.99, 84],
-  [83, 83.99, 85], [84, 84.99, 86], [85, 85.99, 87], [86, 86.99, 88], [87, 87.99, 89],
-  [88, 88.99, 90], [89, 89.99, 91], [90, 90.99, 92], [91, 91.99, 93], [92, 92.99, 94],
-  [93, 93.99, 95], [94, 94.99, 96], [95, 95.99, 97], [96, 97.49, 98], [97.5, 99.49, 99],
-  [99.5, 100, 100],
-]
-
-// ─── DepEd Descriptor Table (matches the official template's "DESCRIPTORS" table) ────────
-const DESCRIPTOR_TABLE = [
-  [0, 64, 'Emerging'], [65, 74, 'Developing'], [75, 79, 'Connecting'],
-  [80, 89, 'Benchmarking'], [90, 100, 'Advancing'],
-]
-
-function transmute(g) {
-  g = Number(g)
-  if (isNaN(g)) return null
-  if (g >= 100) return 100
-  if (g < 0) return 60
-  for (const [lo, hi, out] of TRANSMUTATION_TABLE) {
-    if (g >= lo && g <= hi) return out
-  }
-  return 60
-}
-
-function descriptorFor(termGrade) {
-  const g = Number(termGrade)
-  if (isNaN(g)) return ''
-  for (const [lo, hi, label] of DESCRIPTOR_TABLE) {
-    if (g >= lo && g <= hi) return label
-  }
-  return ''
-}
-
-// ─── Subject weights (DepEd) ──────────────────────────────────────────────────
-function getWeights(subject) {
-  const upper = (subject || '').toUpperCase()
-  if (upper.includes('EPP') || upper.includes('TLE') || upper.includes('PANTAHANAN'))
-    return { ww: 0.20, pt: 0.60, qa: 0.20 }
-  // Default (matches the attached template): WW 20%, PT 50%, ST+TE 30%
-  return { ww: 0.20, pt: 0.50, qa: 0.30 }
-}
 
 function termLabel(q) {
   const map = { '1st': 'TERM 1', '2nd': 'TERM 2', '3rd': 'TERM 3' }
